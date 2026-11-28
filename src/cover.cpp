@@ -821,7 +821,10 @@ void prepare(Cover *d, double dt)
 		     });
 	// teammates' patches take the map around them
 	d->painted = d->cleaned && d->s_mates > 0 &&
-		     pass(d, d->paint, rw, rh, "Paint", [&] { set_tex(d->p[P_clean], d->clean); });
+		     pass(d, d->paint, rw, rh, "Paint", [&] {
+			     set_tex(d->p[P_clean], d->clean);
+			     set_tex(d->p[P_cells_tex], d->cells_tr); // icon centers: the fill there is map
+		     });
 	// and lose the speckle where neighbouring pixels took different lines
 	d->smoothed = d->painted && d->has_smooth &&
 		      pass(d, d->smooth_tr, rw, rh, "Smooth", [&] { set_tex(d->p[P_clean], d->paint); });

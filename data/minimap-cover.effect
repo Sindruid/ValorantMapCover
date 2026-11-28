@@ -54,7 +54,7 @@ uniform texture2d blur_small; // Half/Gauss: their input; Combined: the blurred 
 uniform texture2d mask_prev;  // Mask: last frame's held teammate mask
 uniform texture2d mask_tex;   // Clean: this frame's held teammate mask
 uniform texture2d cand_tex;   // Cells: the 1/2-size icon-center candidates
-uniform texture2d cells_tex;  // Mask: the best icon center per 8x8 block (region px, ring radius, score)
+uniform texture2d cells_tex;  // Mask, Paint: the best icon center per 8x8 block (region px, ring radius, score)
 uniform float2 mask_origin;   // Mask: where last frame's region was (it can move)
 uniform float2 mask_size;
 uniform float mask_valid;     // Mask: last frame's mask is usable; Clean: mask_tex is
@@ -334,83 +334,151 @@ float pale_teal(float3 c)
 	return smoothstep(0.66, 0.72, mx) * smoothstep(0.14, 0.18, sat) * smoothstep(0.45, 0.55, hf) * (1.0 - smoothstep(0.92, 1.0, hf));
 }
 
+// Colorless: up to ~4 levels between channels (a video's chroma noise) is still gray.
 float greyness(float3 c)
 {
 	return 1.0 - smoothstep(0.012, 0.03, max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)));
 }
 
-// Vision cones: colorless light gray wedges that add ~+63/255 to the map under them: the floor
-// (118) -> ~181, the raised floor (~138-146) -> ~201-209. Your own cone is ~181 too on some maps and
-// ~208 on others (up to ~225 next to your marker). 1 for colorless grays from just above the floor
-// (so a cone's soft edge goes too; flattening the floor itself changes nothing) up to ~205 (keep_own)
-// or ~220 (all cones); darker grays and the white outlines (~248) score 0.
-float coneness(float3 c)
+// A cone's gray: a cone adds the same to every channel, so over the floor it is as colorless as the
+// floor (0-4 levels between channels in a recording). A bright sky or fog behind the map can be a
+// near gray too, but a tinted one (5 levels and up).
+float cone_grey(float3 c)
 {
-	float mx = max(c.r, max(c.g, c.b));
-	float hi = keep_own ? 0.806 : 0.88;
-	return greyness(c) * smoothstep(0.466, 0.48, mx) * (1.0 - smoothstep(hi - 0.01, hi + 0.01, mx));
+	return 1.0 - smoothstep(0.013, 0.019, max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)));
 }
 
-// The body of a vision cone: a cone gray (~181 over the floor, ~201 over the raised floor; all
-// cones: ~196-225 too) with hard edges. Its neighbours 3 px away all round are either the same gray
+// Brightness for the gray tests: luma (in a recording it is exact, while the coarse chroma can put
+// the brightest channel a level or two off from pixel to pixel).
+float lv(float3 c)
+{
+	return dot(c, LUMA);
+}
+
+// Vision cones: colorless light gray wedges that add ~+63/255 to the map under them: the floor
+// (118) -> ~181, the raised floors (~122-150) -> ~185-213. Your own cone is ~181 too on some maps and
+// adds ~+90 on others (~208 over the floor, up to ~225 next to your marker). 1 for colorless grays
+// from just above the floor (so a cone's soft edge goes too; flattening the floor itself changes
+// nothing) up to ~220; darker grays and the white outlines (~248) score 0. Which cones are your own
+// (keep_own) is decided by uncone, from how much a cone lifts the map under it.
+float coneness(float3 c)
+{
+	float mx = lv(c);
+	return cone_grey(c) * smoothstep(0.466, 0.48, mx) * (1.0 - smoothstep(0.87, 0.89, mx));
+}
+
+// A glare's slow ramp through q (gray mx): in some direction, 10 and 11.5 px away, a few levels off
+// both times, the same way and the farther one at least as far. A cone is the same gray there or a
+// clear step; one sample on a step's soft edge isn't a ramp, nor is a ramp on one side only cut
+// short by an edge on the other (glare next to a roof or the map).
+float ramp_at(float2 q, float mx)
+{
+	float ramp = 0.0;
+	for (int f = 0; f < 4; f++) {
+		float2 v = float2(cos(float(f) * (TAU / 4.0)), sin(float(f) * (TAU / 4.0))) * k;
+		float3 wa = rgb_at0(q + v * 10.0);
+		float da = lv(wa) - mx;
+		float db = lv(rgb_at0(q + v * 11.5)) - mx;
+		float ra = smoothstep(0.012, 0.02, abs(da)) * (1.0 - smoothstep(0.045, 0.06, abs(da))) * greyness(wa);
+		float rb = smoothstep(0.012, 0.02, abs(db)) * (1.0 - smoothstep(0.05, 0.07, abs(db)));
+		ramp = max(ramp, da * db > 0.0 && abs(db) > abs(da) - 0.004 ? min(ra, rb) : 0.0);
+	}
+	return ramp;
+}
+
+// A cone's flat body at q: a cone gray, the same 4 px away all round, and 10 px away the same or a
+// clear step (not a glare's slow ramp, which is a few levels off there).
+bool flat_body(float2 q)
+{
+	float3 c = rgb_at0(q);
+	float mx = lv(c);
+	if (cone_grey(c) < 0.5 || mx < 0.692 || mx > 0.88)
+		return false;
+	float d = 0.0;
+	for (int a = 0; a < 4; a++) {
+		float2 v = float2(cos(float(a) * (TAU / 4.0)), sin(float(a) * (TAU / 4.0))) * 4.0 * k;
+		d = max(d, abs(lv(rgb_at0(q + v)) - mx));
+	}
+	return d < 0.014 && ramp_at(q, mx) < 0.5;
+}
+
+// 1 if from q (gray mx) a line runs within ~16 px into a cone's flat body through grays only, a
+// few levels at a time (no outline, wall or map edge on the way).
+float cone_link(float2 q, float mx)
+{
+	[loop] for (int d = 0; d < 8; d++) {
+		float2 u = float2(cos(float(d) * (TAU / 8.0)), sin(float(d) * (TAU / 8.0))) * 2.0 * k;
+		float prev = mx;
+		[loop] for (int i = 1; i <= 8; i++) {
+			float2 p = q + u * float(i);
+			float3 c = rgb_at0(p);
+			float v = lv(c);
+			if (abs(v - prev) > 0.03 || cone_grey(c) < 0.5)
+				break;
+			if (flat_body(p))
+				return 1.0;
+			prev = v;
+		}
+	}
+	return 0.0;
+}
+
+// The body of a vision cone: a cone gray (~181 over the floor, ~185-213 over the raised floors, up
+// to ~225 for your own) with hard edges. Its neighbours 3 px away all round are either the same gray
 // (the body) or clearly something else (floor, raised floor, an outline, a wall, an icon): a step.
 // A smooth game gradient behind the map (glare, fog) passes through those grays too, but as a ramp:
 // 3 px away it is a few levels off, which no cone ever is. So: flat 4 px away all round, or (a cone
 // in a narrow corridor, never flat all round) at least 3 of 8 neighbours 3 px away the same and none
 // a near miss, with the map's floor gray or a white outline within ~8 px (textured game glare
 // behind the map can have steps too, but not those). A slow ramp (a glare brightening <1 level per
-// pixel) looks flat up close, but 10 px away it is several levels off on two sides; a cone there
-// is the same gray or a clear step.
+// pixel) looks flat up close, but 10 px away it is several levels off (ramp_at); a cone there is
+// the same gray or a clear step.
 float cone_body(float2 q)
 {
 	float3 c = rgb_at0(q);
-	float mx = max(c.r, max(c.g, c.b));
-	float lvl = max(1.0 - smoothstep(0.016, 0.028, abs(mx - 0.7098)), 1.0 - smoothstep(0.012, 0.02, abs(mx - 0.792)));
-	if (!keep_own)
-		lvl = max(lvl, smoothstep(0.755, 0.775, mx) * (1.0 - smoothstep(0.88, 0.90, mx)));
-	lvl *= greyness(c);
-	if (lvl <= 0.0)
+	float mx = lv(c);
+	float lvl0 = smoothstep(0.68, 0.692, mx) * (1.0 - smoothstep(0.88, 0.90, mx)) * cone_grey(c);
+	if (lvl0 <= 0.0)
 		return 0.0;
-	float ramp = 0.0;
-	for (int f = 0; f < 4; f++) {
-		float2 v = float2(cos(float(f) * (TAU / 4.0)), sin(float(f) * (TAU / 4.0))) * 10.0 * k;
-		float3 w = rgb_at0(q + v);
-		float dw = abs(max(w.r, max(w.g, w.b)) - mx);
-		ramp += smoothstep(0.012, 0.02, dw) * (1.0 - smoothstep(0.045, 0.06, dw)) * greyness(w);
-	}
-	lvl *= 1.0 - smoothstep(1.2, 1.8, ramp);
-	if (lvl <= 0.0)
-		return 0.0;
+	float lvl = lvl0;
+	lvl *= 1.0 - smoothstep(0.4, 0.7, ramp_at(q, mx));
 	float d4 = 0.0;
 	for (int a = 0; a < 4; a++) {
 		float2 v = float2(cos(float(a) * (TAU / 4.0)), sin(float(a) * (TAU / 4.0))) * 4.0 * k;
 		float3 w = rgb_at0(q + v);
-		d4 = max(d4, abs(max(w.r, max(w.g, w.b)) - mx));
+		d4 = max(d4, abs(lv(w) - mx));
 	}
+	// Where a cone fades out (its far end, over the raised floor) it is a gentle ramp itself: that
+	// is a cone if it runs on, without crossing an edge, into a cone's flat body.
+	float soft = 0.0;
+	if (lvl < 0.5 || d4 >= 0.012)
+		soft = lvl0 * (1.0 - smoothstep(0.03, 0.045, d4)) * cone_link(q, mx);
+	if (lvl <= 0.0)
+		return soft;
 	float flat = 1.0 - smoothstep(0.012, 0.019, d4);   // a few levels of video noise; a ramp is ~6+
 	if (flat > 0.5)
-		return lvl * flat;
+		return max(lvl * flat, soft);
 	float same = 0.0;
 	float miss = 0.0;
 	for (int i = 0; i < 8; i++) {
 		float2 u = float2(cos(float(i) * (TAU / 8.0)), sin(float(i) * (TAU / 8.0))) * 3.0 * k;
 		float3 o = rgb_at0(q + u);
-		float d = abs(max(o.r, max(o.g, o.b)) - mx);
+		float d = abs(lv(o) - mx);
 		float sm = 1.0 - smoothstep(0.010, 0.015, d);
 		same += sm;
 		miss = max(miss, (1.0 - sm) * (1.0 - smoothstep(0.035, 0.05, d)) * greyness(o));
 	}
 	float stp = smoothstep(2.5, 3.5, same) * (1.0 - miss);
 	if (stp <= 0.0)
-		return lvl * flat;
+		return max(lvl * flat, soft);
 	float onmap = 0.0;
 	[loop] for (int j = 0; j < 16 && onmap < 0.5; j++) {
 		float2 e = float2(cos(float(j) * (TAU / 8.0)), sin(float(j) * (TAU / 8.0))) * (j < 8 ? 5.0 : 8.0) * k;
 		float3 o = rgb_at0(q + e);
-		float om = max(o.r, max(o.g, o.b));
+		float om = lv(o);
 		onmap = max(onmap, greyness(o) * max(1.0 - smoothstep(0.008, 0.016, abs(om - FLOOR_GREY.r)), smoothstep(0.93, 0.96, om)));
 	}
-	return lvl * max(flat, stp * onmap);
+	return max(lvl * max(flat, stp * onmap), soft);
 }
 
 // A cone pixel: a cone gray (coneness) that is a cone's flat body or within ~6 px of one (its soft
@@ -430,11 +498,41 @@ float cone_px(float2 px, float3 c)
 	return m * b;
 }
 
-// Your own cone's body (keep_own): the colorless grays above the teammates' cones (and above their
-// ~201-205 over the raised floor).
-float own_cone(float3 c)
+// A gray as bright as your own cone over the floor (~208 and up) could be your cone (keep_own), or
+// a teammate's over the raised floor (~199-213). Brightness alone can't tell them apart.
+float own_level(float3 c)
 {
-	return greyness(c) * smoothstep(0.806, 0.818, max(c.r, max(c.g, c.b))) * (1.0 - smoothstep(0.90, 0.93, c.g));
+	return greyness(c) * smoothstep(0.77, 0.785, lv(c)) * (1.0 - smoothstep(0.90, 0.93, c.g));
+}
+
+// Whether a cone of brightness v at px is your own: how much it lifts the map, measured across the
+// cone's own edges. From px, 8 lines run out to the first clear step down (within ~64 px), and the
+// flat gray just past it is the map under the cone there: ~0.353 below v is your cone (+90), ~0.247
+// below a teammate's (+63). Steps to anything else (an outline, a wall, the game behind the map, the
+// same cone over another floor) say nothing. 1 only if your cone's lift is seen more often than a
+// teammate's: when in doubt, the cone goes.
+float own_lift(float2 px, float v)
+{
+	float no = 0.0;
+	float nm = 0.0;
+	for (int d = 0; d < 8; d++) {
+		float2 u = float2(cos(float(d) * (TAU / 8.0)), sin(float(d) * (TAU / 8.0))) * k;
+		[loop] for (int i = 1; i <= 32; i++) {
+			float2 q = px + u * (2.0 * float(i));
+			if (abs(lv(rgb_at0(q)) - v) > 0.06) {
+				float3 a = rgb_at0(q + u * 3.0);
+				float3 b = rgb_at0(q + u * 5.0);
+				float la = lv(a);
+				if (greyness(a) * greyness(b) > 0.5 && abs(la - lv(b)) < 0.02) {
+					float dd = v - la;
+					no += 1.0 - smoothstep(0.02, 0.035, abs(dd - 0.353));
+					nm += 1.0 - smoothstep(0.02, 0.035, abs(dd - 0.247));
+				}
+				break;
+			}
+		}
+	}
+	return no > 0.5 && no > nm + 0.5 ? 1.0 : 0.0;
 }
 
 // Vision cones over a bombsite: the cone adds ~+63/255 to what is under it (floor 118 -> 181), so
@@ -488,22 +586,27 @@ float cone_site_px(float2 px, float3 c)
 // Hide cones at strength s: the cone's +0.247 taken off (so the floor goes back to the floor gray
 // and the raised floor to its own gray; a soft edge no lower than the floor), and on a site, off the
 // yellow (its soft edge down to ~0.59, about the darkest site green).
-// With keep_own, the soft edge of your own cone (grays between the floor and its body, right next
-// to its body) stays too.
+// With keep_own, your own cone (own_lift) and its soft edge (grays between the floor and its body,
+// right next to it) stay.
 float3 uncone(float2 px, float3 c, float s)
 {
 	float m = cone_px(px, c);
 	if (keep_own && m > 0.0) {
-		// Own cone body 1.5 and 3 px away in the same direction (a wedge, not the 1-2 px soft edge
-		// of a white outline, whose grays look the same).
-		float near = 0.0;
-		for (int i = 0; i < 8; i++) {
-			float2 u = float2(cos(float(i) * (TAU / 8.0)), sin(float(i) * (TAU / 8.0))) * k;
-			near = max(near, min(own_cone(rgb_at0(px + u * 1.5)), own_cone(rgb_at0(px + u * 3.0))));
+		float vb = own_level(c) > 0.5 ? lv(c) : 0.0;
+		if (vb <= 0.0) {
+			// A body that bright 1.5 and 3 px away in the same direction (a wedge, not the 1-2 px
+			// soft edge of a white outline, whose grays look the same).
+			for (int i = 0; i < 8; i++) {
+				float2 u = float2(cos(float(i) * (TAU / 8.0)), sin(float(i) * (TAU / 8.0))) * k;
+				float3 b = rgb_at0(px + u * 3.0);
+				if (min(own_level(rgb_at0(px + u * 1.5)), own_level(b)) > 0.5)
+					vb = lv(b);
+			}
 		}
-		m *= 1.0 - near;
+		if (vb > 0.0)
+			m *= 1.0 - own_lift(px, vb);
 	}
-	c = lerp(c, saturate(c - clamp(max(c.r, max(c.g, c.b)) - FLOOR_GREY.r, 0.0, 0.247)), m * s);
+	c = lerp(c, saturate(c - clamp(lv(c) - FLOOR_GREY.r, 0.0, 0.247)), m * s);
 	return lerp(c, saturate(c - clamp(c.g - 0.59, 0.0, 0.247)), cone_site_px(px, c) * s);
 }
 
@@ -1033,6 +1136,19 @@ float4 PSClean(VertData v_in) : TARGET
 #define FILL_DIRS 40
 #define FILL_STEPS 80
 
+// The map itself, not the game behind it: the floor grays (cones already gone), the white outlines
+// and a site's yellow. (The game behind can be gray too; this only tells most of it apart.)
+float on_map(float3 c)
+{
+	float v = lv(c);
+	float g = greyness(c);
+	float fl = g * smoothstep(0.40, 0.42, v) * (1.0 - smoothstep(0.64, 0.67, v));
+	float ol = g * smoothstep(0.85, 0.90, v);
+	float site = (1.0 - smoothstep(0.02, 0.035, abs(c.g - c.r))) * smoothstep(0.05, 0.07, c.g - c.b)
+		* (1.0 - smoothstep(0.15, 0.18, c.g - c.b)) * smoothstep(0.52, 0.56, c.g) * (1.0 - smoothstep(0.66, 0.70, c.g));
+	return max(max(fl, ol), site);
+}
+
 float3 median3(float3 a, float3 b, float3 c)
 {
 	return max(min(a, b), min(max(a, b), c));
@@ -1065,8 +1181,8 @@ float4 hole_exit(float2 uv, float2 du, out float steady, out float thin)
 			// A cone gray the Clean pass left (a cone's tip at the icon, where it isn't a clean
 			// wedge yet): carry in the map under it, not the cone.
 			if (s_cones > 0.0) {
-				float mm = max(m.r, max(m.g, m.b));
-				float cg = greyness(m) * max(1.0 - smoothstep(0.03, 0.045, abs(mm - 0.7098)), 1.0 - smoothstep(0.016, 0.026, abs(mm - 0.792)));
+				float mm = lv(m);
+				float cg = cone_grey(m) * smoothstep(0.665, 0.68, mm) * (1.0 - smoothstep(0.87, 0.89, mm));
 				m = lerp(m, saturate(m - clamp(mm - FLOOR_GREY.r, 0.0, 0.247)), cg * s_cones);
 			}
 			steady = exp(-dot(e, e) * 60.0);
@@ -1080,6 +1196,125 @@ float4 hole_exit(float2 uv, float2 du, out float steady, out float thin)
 		prev = a;
 	}
 	return float4(0.0, 0.0, 0.0, -1.0);
+}
+
+// The found teammate icon whose hole covers uv (the nearest): c = its center (uv), r = its ring
+// radius (px).
+bool mate_center(float2 uv, out float2 c, out float r)
+{
+	c = float2(0.0, 0.0);
+	r = 0.0;
+	float best = 1e9;
+	float2 q = uv * reg_size;
+	float2 cs = 8.0 / reg_size;
+	for (int j = -3; j <= 3; j++) {
+		for (int i = -3; i <= 3; i++) {
+			float4 m = cells_tex.SampleLevel(pt, uv + float2(float(i), float(j)) * cs, 0.0);
+			float dd = length(q - m.xy);
+			if (m.a > 0.0 && dd < m.z * 1.3 + 3.0 * k && dd < best) {
+				best = dd;
+				c = m.xy / reg_size;
+				r = m.z;
+			}
+		}
+	}
+	return best < 1e8;
+}
+
+#define RING_N 48
+
+// A point of the ring around a teammate's hole (radius rr px around cp): q = where (px), qc = the
+// map there; 1 if it is the map (not the game behind it, nor another hole).
+float ring_at(float2 cp, float rr, int idx, out float2 q, out float3 qc)
+{
+	float an = (float(idx) + 0.5) * (TAU / float(RING_N));
+	q = cp + float2(cos(an), sin(an)) * rr;
+	float4 m = clean.SampleLevel(pt, q / reg_size, 0.0);
+	qc = m.rgb;
+	return m.a > 0.99 ? on_map(m.rgb) : 0.0;
+}
+
+// A player stands on the map, so a corridor that runs into a teammate's hole reaches at least the
+// icon's center (a dead end or a corner under the icon, where the fill's lines meet the game behind
+// the map on both sides and would cut the corridor short). Around the hole runs a ring; each stretch
+// of it that is the map is a corridor coming in, and carries on at its own width straight to the
+// center and half its width past it (so two corridors meeting at the icon make a square corner),
+// with its white outline along its sides and across its end, but not where it runs into another of
+// them. 1 where uv is in such a corridor (col = its floor, or the outline), 0 elsewhere. A stretch half the ring or more (the icon on an
+// edge of a room, not in a corridor) adds nothing: the fill's lines already carry that edge across.
+float corridor_in(float2 uv, float2 c, float r, out float3 col)
+{
+	col = FLOOR_GREY;
+	float2 p = uv * reg_size;
+	float2 cp = c * reg_size;
+	float rr = r * 1.3 + 5.0 * k;
+	float gap = TAU * rr / float(RING_N);
+	float2 q;
+	float3 qc;
+	int s0 = -1;
+	[loop] for (int i = 0; i < RING_N; i++) {
+		if (ring_at(cp, rr, i, q, qc) < 0.5) {
+			s0 = i;
+			break;
+		}
+	}
+	if (s0 < 0)
+		return 0.0;   // the map all round: the fill has it
+	float best = 0.0;
+	float olw = 1.0;   // the outline only where every corridor here has its outline
+	float3 fl_best = FLOOR_GREY;
+	float3 ol_best = FLOOR_GREY;
+	int run = 0;
+	float2 q1 = float2(0.0, 0.0);
+	float2 q2 = float2(0.0, 0.0);
+	float3 c1 = FLOOR_GREY;
+	float3 c2 = FLOOR_GREY;
+	float3 fsum = float3(0.0, 0.0, 0.0);
+	float fn = 0.0;
+	[loop] for (int j = 1; j <= RING_N; j++) {
+		int idx = (s0 + j) % RING_N;
+		if (ring_at(cp, rr, idx, q, qc) > 0.5) {
+			if (run == 0) {
+				q1 = q;
+				c1 = qc;
+				fsum = float3(0.0, 0.0, 0.0);
+				fn = 0.0;
+			}
+			q2 = q;
+			c2 = qc;
+			run++;
+			float fw = 1.0 - smoothstep(0.80, 0.85, lv(qc));   // its floor, not its outlines
+			fsum += qc * fw;
+			fn += fw;
+		} else if (run > 0) {
+			float2 mid = 0.5 * (q1 + q2);
+			float ln = length(cp - mid);
+			if (run < RING_N / 2 && ln > 0.3 * rr) {
+				float2 u = (cp - mid) / ln;
+				float2 nrm = float2(-u.y, u.x);
+				float hw = 0.5 * abs(dot(q2 - q1, nrm)) + 0.5 * gap;
+				float end = ln + hw;
+				float along = dot(p - mid, u);
+				float across = abs(dot(p - mid, nrm));
+				float in_c = (1.0 - smoothstep(hw - 0.5, hw + 0.5, across)) * (1.0 - smoothstep(end - 0.5, end + 0.5, along))
+					* smoothstep(-1.0, 0.0, along);
+				// the outline: what the ring met at the stretch's ends, if that is one
+				float3 ol = lv(c1) > lv(c2) ? c1 : c2;
+				float edge = min(hw - across, end - along);   // px in from the corridor's edge
+				float is_ol = smoothstep(0.80, 0.85, lv(ol)) * (1.0 - smoothstep(1.0 * k, 1.6 * k, edge));
+				if (in_c > 0.5)
+					olw = min(olw, is_ol);
+				if (in_c > best) {
+					best = in_c;
+					fl_best = fn > 0.5 ? fsum / fn : FLOOR_GREY;
+					ol_best = ol;
+				}
+			}
+			run = 0;
+		}
+	}
+	col = lerp(fl_best, ol_best, best > 0.5 ? olw : 0.0);
+	return best;
 }
 
 // Hide teammates, second half: each masked pixel (alpha < 1 in the cleaned region) is painted with
@@ -1144,11 +1379,21 @@ float4 PSPaint(VertData v_in) : TARGET
 		// map) met on two sides would otherwise paint a dark band across the floor
 		float sal = max(0.5 * (length(ea[j] - mean) + length(eb[j] - mean)) - 0.04, 0.0) * st[j] * smoothstep(0.06, 0.15, th[j]);
 		float len = ta[j] + tb[j] + 1.0;
-		float w = match * (0.03 + sal) * (0.03 + sal) / len;
+		// lean toward the map: a line with the map at both ends counts ~3x one with the game behind it
+		float w = match * (0.03 + sal) * (0.03 + sal) / len * lerp(0.35, 1.0, min(on_map(ea[j]), on_map(eb[j])));
 		acc += lerp(ea[j], eb[j], (ta[j] + 0.5) / len) * w;
 		ws += w;
 	}
 	float3 fill = ws > 1e-7 ? acc / ws : near_c;
+	// A corridor that runs into the hole carries on to under the icon (where the fill there isn't
+	// the map already).
+	float2 ic;
+	float ir;
+	if (mate_center(v_in.uv, ic, ir)) {
+		float3 cc;
+		float cin = corridor_in(v_in.uv, ic, ir, cc);
+		fill = lerp(fill, cc, cin * (1.0 - on_map(fill)));
+	}
 	// The hole's soft edge still holds the icon's faint outer edge: fill it fully (the fill there is
 	// the map just outside, so the edge stays seamless).
 	return float4(lerp(me.rgb, fill, saturate((1.0 - me.a) * 4.0) * s_mates), me.a);   // alpha kept for the debug view
@@ -1194,8 +1439,8 @@ float4 PSSmooth(VertData v_in) : TARGET
 	return float4(p4, me.a);
 }
 
-// Against flicker: where the game's minimap hasn't changed since last frame, the cleaned map eases
-// toward this frame's (~60 ms), so a pixel that cone or teammate removal takes one frame and leaves
+// Against flicker: where the game's minimap hasn't changed since last frame (nor around it), the
+// cleaned map eases toward this frame's (~60 ms), so a pixel that cone or teammate removal takes one frame and leaves
 // the next settles in between instead of blinking. Where the minimap changed under it (it turned, a
 // teammate or a cone moved), this frame's is taken as it is, so nothing trails behind motion.
 // Last frame is read at its own region position, as the region can move.
@@ -1208,10 +1453,21 @@ float4 PSSteady(VertData v_in) : TARGET
 	float2 puv = (px - mask_origin) / mask_size;
 	if (puv.x < 0.0 || puv.y < 0.0 || puv.x > 1.0 || puv.y > 1.0)
 		return cur;
+	// moved: here or anywhere within ~12 px (past a few levels of video noise). Inside a flat area
+	// (a cone's body) a moving minimap changes nothing at the pixel itself, and a miss at an edge
+	// would be held and dragged along behind the motion as a streak.
 	float3 raw = image.Sample(pt, v_in.uv).rgb;
-	float3 rawp = raw_prev.Sample(pt, puv).rgb;
-	float3 dr = abs(raw - rawp);
-	float moved = smoothstep(0.02, 0.05, max(dr.r, max(dr.g, dr.b)));   // past a few levels of video noise
+	float3 dr = abs(raw - raw_prev.Sample(pt, puv).rgb);
+	float dm = max(dr.r, max(dr.g, dr.b));
+	float2 tx = k / reg_size;
+	float2 tp = k / mask_size;
+	for (int i = 0; i < 24; i++) {
+		float an = float(i) * (TAU / 8.0) + float(i / 8) * 0.39;
+		float2 u = float2(cos(an), sin(an)) * (i < 8 ? 3.0 : (i < 16 ? 6.5 : 12.0));
+		float3 d = abs(image.SampleLevel(pt, v_in.uv + u * tx, 0.0).rgb - raw_prev.SampleLevel(pt, puv + u * tp, 0.0).rgb);
+		dm = max(dm, max(d.r, max(d.g, d.b)));
+	}
+	float moved = smoothstep(0.02, 0.05, dm);
 	float3 hist = hist_prev.Sample(pt, puv).rgb;
 	float a = 1.0 - exp(-clamp(dt, 0.0, 0.1) / 0.06);
 	return float4(lerp(lerp(hist, cur.rgb, a), cur.rgb, moved), cur.a);
