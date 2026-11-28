@@ -1,0 +1,42 @@
+Valorant Map Cover {version}
+============================
+
+An OBS filter that hides Valorant's minimap on your stream: your teammates, their vision cones,
+or all of it, so viewers can't use your stream to see where your team is. It finds the minimap by
+itself and follows it if you change its size or position in Valorant's settings.
+
+Needs: OBS Studio 33 or newer on Windows 10 or 11.
+
+The easy way to install it is the installer from https://sindruid.com/streamtools/valorant-map-cover
+This zip is for installing it by hand.
+
+
+Install by hand
+---------------
+1. Close OBS.
+2. Copy the mapcover folder from this zip into
+       C:\ProgramData\obs-studio\plugins
+   (Make the plugins folder if it isn't there. Windows may ask for permission: click Continue.)
+   You should end up with C:\ProgramData\obs-studio\plugins\mapcover\mapcover.dll.
+3. Open OBS. In the Tools menu, click "Valorant Map Cover: Settings". The page that opens adds the
+   filter to your game capture and has all its settings, with a live preview.
+
+To update, close OBS and replace the mapcover folder with the new one. (Installed this way, the
+settings page can't update it by itself: it tells you when there's a new version.)
+To uninstall, close OBS and delete C:\ProgramData\obs-studio\plugins\mapcover.
+
+
+Good to know
+------------
+- The settings page saves as you go: there's no Save button.
+- OBS's Settings, Hotkeys has "Valorant Map Cover: on / off" for turning every cover on or off.
+- The filter is also under the game capture's Filters, as "Valorant Map Cover". Its properties
+  there have a button that opens the settings page.
+
+
+License
+-------
+See SOURCE.txt and LICENSE.txt.
+
+Valorant Map Cover isn't made, endorsed or supported by Riot Games. Valorant is a trademark of
+Riot Games, Inc.

@@ -1,0 +1,1412 @@
+// Valorant Map Cover's shader: every GPU pass of the filter (src/cover.cpp sets the parameters
+// and runs the techniques in order). Installed as data/minimap-cover.effect.
+//
+// Four layers, each with its own strength (0..1), mixed in one pass:
+//   cones     Hide vision cones: teammates' light gray wedges go back to the floor gray (on a
+//             bombsite, back to the site's yellow); your own (brighter) cone can stay.
+//   mates     Hide teammates: each teammate icon (teal ring, arrow, portrait) is found as a whole and
+//             painted over with the map around it (walls, outlines and site edges carry on straight
+//             through it, a site stays yellow).
+//   blend     Blend into the game: the minimap is filled with the colors around it; below 100% the
+//             (cones/teammates-cleaned) map shows through, blurred.
+//   img       Your image: a picture or GIF placed exactly over the minimap, on top.
+// The cones and teammates layers keep the map readable; blend and img cover it.
+//
+// Techniques:
+//   Detect    1 pixel: probes the minimap's thin light ring and folds it into the previous state
+//             (ping-pong 1x1 float textures): (on, s since ring seen, visibility 0..1, s since on/off).
+//   Fit       80x17 pixels, read back to the CPU a few frames later (never stalls): row 16 = the state
+//             and how well the current ring fits; rows 0-15 = scores for a batch of other ring sizes
+//             and positions (only while the filter is searching: minimap size changed or not found).
+//   Boundary  48x2 pixels: the color just outside the ring at 48 points (row 0, smoothed over time)
+//             and where they are (row 1), for the blend fill.
+//   Down      the region at 1/8 size: alpha = whether the 8x8 block holds any teammate teal (so
+//             the passes below skip everything far from a teammate, cheaply).
+//   Cand      at 1/2 size, near teal: is this point the center of a teammate icon? From it, 16 rays
+//             march out to the first teal; if most meet it at one distance, that is the ring (any
+//             icon size: icons follow Valorant's Minimap Zoom). rgba = refined center, ring radius,
+//             score.
+//   Cells     at 1/8 size: the best icon center in each 8x8 block.
+//   Mask      the teammate mask at full size: every found icon's whole disc (ring, portrait) and the
+//             teal near it (arrow), plus any teammate teal at all; held over time (ping-pong): a
+//             pixel joins it at once and leaves only after being missed for MATE_HOLD s, then fades
+//             over the rest of MATE_SPAN, so an icon doesn't blink through when detection drops out.
+//   Clean     the region at full size with cones and teammates removed (alpha = 1 - teammate mask).
+//   Paint     fills the teammate holes: straight lines through the hole in 40 directions, from one
+//             edge of it to the other; where both ends show the same thing, it carries on between
+//             them (see PSPaint).
+//   Half      halves a texture (each texel = the exact 2x2 average, one bilinear tap): the cleaned
+//             region is halved down to about the blur's size, so the blur is made from the finished
+//             map and nothing hidden comes back through it.
+//   Gauss     a 9-tap Gaussian along one axis at that size (run twice: across, then down).
+//   Combined  all layers, only inside the cover's bounding box over the untouched frame.
+//
+// All positions are in source pixels (pixel centers at +0.5). `k` = source height / 1080.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;      // copy of the frame around the minimap (sRGB values)
+uniform texture2d state_tex;  // 1x1 state
+uniform texture2d bnd;        // 48x2 boundary colors and positions
+uniform texture2d bnd_prev;   // the same, last frame (for temporal smoothing)
+uniform texture2d small;      // the region at 1/8 size (alpha = teammate teal)
+uniform texture2d clean;      // the region with cones and teammates removed (or the region itself)
+uniform texture2d blur_small; // Half/Gauss: their input; Combined: the blurred cleaned region
+uniform texture2d mask_prev;  // Mask: last frame's held teammate mask
+uniform texture2d mask_tex;   // Clean: this frame's held teammate mask
+uniform texture2d cand_tex;   // Cells: the 1/2-size icon-center candidates
+uniform texture2d cells_tex;  // Mask: the best icon center per 8x8 block (region px, ring radius, score)
+uniform float2 mask_origin;   // Mask: where last frame's region was (it can move)
+uniform float2 mask_size;
+uniform float mask_valid;     // Mask: last frame's mask is usable; Clean: mask_tex is
+uniform texture2d raw_prev;   // Steady: last frame's copy of the frame (at mask_origin/mask_size)
+uniform texture2d hist_prev;  // Steady: last frame's steadied cleaned region (same place)
+
+uniform float2 reg_origin;
+uniform float2 reg_size;
+uniform float2 src_size;
+uniform float2 centre;
+uniform float radius;
+uniform float k;
+uniform bool keep_own;        // cones: keep your own (brighter) vision cone
+
+uniform float fit_mode;       // 0 = only row 16, 1 = coarse search batch, 2 = fine search batch
+uniform float fit_r0;
+uniform float2 fit_t0;        // ring's top-left tangent corner (center - radius)
+
+uniform float dt;
+uniform float hold;
+uniform float bnd_alpha;      // how far this frame moves the boundary colors (0..1)
+
+uniform float2 box_origin;
+uniform float2 box_size;
+uniform float t;
+
+uniform float s_blend;
+uniform float s_mates;
+uniform float s_cones;
+uniform float blur_mode;      // blend, what shows through: 0 = sharp, 1 = small tent blur over the
+                              // full-size map (blur_px apart), 2 = blur_small (already blurred)
+uniform float blur_px;        // blend: how far the blur reaches (px)
+uniform float2 blur_dir;      // Gauss: one texel along the axis (uv)
+uniform float blur_sig;       // Gauss: sigma in texels
+uniform float detail;         // blend: mirrored edge texture (0 = off)
+uniform texture2d overlay;    // img: the picture (premultiplied alpha, sRGB values)
+uniform float s_img;          // img: its strength (0 = off)
+uniform float2 img_size;      // img: its size in pixels
+uniform float img_scale;      // img: 1 = exactly the minimap's ring
+uniform bool img_round;       // img: cut to the ring (else the whole picture, fitted inside it)
+uniform bool debug;
+uniform bool out_linear;
+
+sampler_state lin {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+sampler_state pt {
+	Filter = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData o;
+	o.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	o.uv = v_in.uv;
+	return o;
+}
+
+#define PROBES 32
+#define NB 48
+#define TAU 6.2831853
+#define FLOOR_GREY float3(0.4627, 0.4627, 0.4627)   // Valorant minimap floor, 118/255
+#define LUMA float3(0.2126, 0.7152, 0.0722)
+#define MATE_HOLD 0.15   // s a teammate pixel stays masked after detection last saw it
+#define MATE_SPAN 0.35   // s until it has faded out (also the age's 0..1 range in the mask texture)
+
+float3 rgb_at(float2 q)
+{
+	return image.Sample(lin, (q - reg_origin) / reg_size).rgb;
+}
+
+// The same at a fixed mip level: inside long loops plain Sample needs derivatives, which makes
+// the shader compiler unroll the loop (very slow to compile); SampleLevel keeps it a loop.
+float3 rgb_at0(float2 q)
+{
+	return image.SampleLevel(lin, (q - reg_origin) / reg_size, 0.0).rgb;
+}
+
+// Unfiltered pixel (thin teal rings lose their saturation under bilinear blending).
+float3 rgb_pt(float2 q)
+{
+	return image.Sample(pt, (q - reg_origin) / reg_size).rgb;
+}
+
+// ---------------------------------------------------------------- detection
+
+// One probe of a ring (center c, radius R) at angle a: x = strong hit, y = weak hit, z = contrast
+// exactly on the ring (ranks near-identical fits). The ring is a ~1.5 px light line (white at ~13%
+// over the game), so it is brighter than the pixels just inside and outside it. Contrast is measured
+// relative to the headroom (dark or bright background) so it survives dim menus and white walls
+// alike. `tol` = how far off the ring may be (k for detection, wider for the coarse search).
+float3 ring_probe(float2 c, float R, float a, float tol)
+{
+	float2 d = float2(cos(a), sin(a));
+	float on0 = dot(rgb_at(c + d * R), LUMA);
+	float on = max(on0, max(dot(rgb_at(c + d * (R - tol)), LUMA), dot(rgb_at(c + d * (R + tol)), LUMA)));
+	if (tol > 1.5 * k)
+		on = max(on, max(dot(rgb_at(c + d * (R - 0.5 * tol)), LUMA), dot(rgb_at(c + d * (R + 0.5 * tol)), LUMA)));
+	float off = max(dot(rgb_at(c + d * (R - tol - 3.0 * k)), LUMA), dot(rgb_at(c + d * (R + tol + 3.0 * k)), LUMA));
+	float head = max(min(off, 1.0 - off), 0.15);
+	float cc = on - off;
+	float rel = cc / head;
+	return float3((rel > 0.07 && cc > 0.012) ? 1.0 : 0.0, (rel > 0.035 && cc > 0.005) ? 1.0 : 0.0, saturate((on0 - off) / head));
+}
+
+float2 probe(int i)
+{
+	return ring_probe(centre, radius, (float(i) + 0.5) * (TAU / float(PROBES)), k).xy;
+}
+
+// How well a ring fits: x = strong hits, y = weak hits (fractions), z = mean contrast on the ring.
+float3 fit_score(float2 c, float R)
+{
+	float3 acc = float3(0.0, 0.0, 0.0);
+	for (int i = 0; i < PROBES; i++)
+		acc += ring_probe(c, R, (float(i) + 0.5) * (TAU / float(PROBES)), k);
+	return acc / float(PROBES);
+}
+
+// Coarse search: 16 probes, each forgiving +-3 px, so a grid of 2-3 px steps can't miss the ring.
+float3 fit_score_coarse(float2 c, float R)
+{
+	float3 acc = float3(0.0, 0.0, 0.0);
+	for (int i = 0; i < 16; i++)
+		acc += ring_probe(c, R, (float(i) + 0.5) * (TAU / 16.0), 3.0 * k);
+	return acc / 16.0;
+}
+
+// Share of the minimap's inside that is its flat floor gray (118): 8-30% in game whatever is behind
+// the map, 0 in menus and agent select. 96 points on a sunflower spiral inside 0.95 R.
+#define FLOOR_PTS 96
+float floor_share()
+{
+	float n = 0.0;
+	[loop] for (int i = 0; i < FLOOR_PTS; i++) {
+		float rr = 0.95 * radius * sqrt((float(i) + 0.5) / float(FLOOR_PTS));
+		float an = float(i) * 2.39996323;
+		float3 c = rgb_at0(centre + float2(cos(an), sin(an)) * rr);
+		float mx = max(c.r, max(c.g, c.b));
+		float mn = min(c.r, min(c.g, c.b));
+		n += (mx - mn < 0.02 && abs(mx - FLOOR_GREY.r) < 0.02) ? 1.0 : 0.0;
+	}
+	return n / float(FLOOR_PTS);
+}
+
+float4 PSDetect(VertData v_in) : TARGET
+{
+	float4 s = state_tex.Sample(pt, float2(0.5, 0.5));
+	float2 hits = float2(0.0, 0.0);
+	for (int i = 0; i < PROBES; i++)
+		hits += probe(i);
+	hits /= float(PROBES);
+
+	bool was_on = s.r > 0.5;
+	// Turn on on strong evidence (real minimap 0.94-1.0, elsewhere <= 0.22); stay on while even a
+	// faint ring is there (minimap dimmed under the Esc menu), and for `hold` s after it goes.
+	// Over a bright background the ring can be too faint to count, but the floor gray still shows the
+	// map is there: then a faint ring is enough, and once on, the floor alone keeps it on.
+	float fl = floor_share();
+	bool seen = hits.x >= 0.5 || (was_on && hits.y >= 0.45) || (fl >= 0.08 && hits.y >= 0.15) || (was_on && fl >= 0.06);
+	float absent = seen ? 0.0 : s.g + dt;
+	bool on = seen || (was_on && absent < hold);
+	float vis = saturate(s.b + (on ? dt / 0.55 : -dt / 0.5));
+	float since = (on == was_on) ? s.a + dt : 0.0;
+	return float4(on ? 1.0 : 0.0, min(absent, 100.0), vis, min(since, 1000.0));
+}
+
+// 80x17 pixels for the filter to read back. Row 16: (0) the state, (1) how well the current ring
+// fits. Rows 0-15, one hypothesis per pixel (cover.cpp's fit_hyp computes the same positions):
+//   coarse  radius fit_r0 + x*2k (x < 80), tangent corner fit_t0 + (y%4, y/4)*3k;
+//   fine    radius fit_r0 + (x%8 - 3.5)k, corner fit_t0 + (x/8 - 3.5, y - 7.5)k (x < 64).
+float4 PSFit(VertData v_in) : TARGET
+{
+	float x = floor(v_in.uv.x * 80.0);
+	float y = floor(v_in.uv.y * 17.0);
+	if (y > 15.5) {
+		if (x < 0.5)
+			return state_tex.Sample(pt, float2(0.5, 0.5));
+		if (x < 1.5)
+			return float4(fit_score(centre, radius), 1.0);
+		return float4(0.0, 0.0, 0.0, 0.0);
+	}
+	if (fit_mode < 0.5)
+		return float4(0.0, 0.0, 0.0, 0.0);
+	float R;
+	float2 tc;
+	if (fit_mode < 1.5) {
+		R = fit_r0 + x * 2.0 * k;
+		float row = floor(y / 4.0);
+		tc = fit_t0 + float2(y - row * 4.0, row) * 3.0 * k;
+	} else {
+		if (x > 63.5)
+			return float4(0.0, 0.0, 0.0, 0.0);
+		float col = floor(x / 8.0);
+		R = fit_r0 + (x - col * 8.0 - 3.5) * k;
+		tc = fit_t0 + float2(col - 3.5, y - 7.5) * k;
+	}
+	if (R < 20.0 * k)
+		return float4(0.0, 0.0, 0.0, 0.0);
+	float2 c = tc + R;
+	return float4(fit_mode < 1.5 ? fit_score_coarse(c, R) : fit_score(c, R), 1.0);
+}
+
+// ---------------------------------------------------------------- helpers
+
+float hash12(float2 p)
+{
+	float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
+	p3 += dot(p3, float3(p3.y, p3.z, p3.x) + 33.33);
+	return frac((p3.x + p3.y) * p3.z);
+}
+
+bool in_source(float2 q, float m)
+{
+	return q.x > m && q.y > m && q.x < src_size.x - m && q.y < src_size.y - m;
+}
+
+float3 to_out(float3 c)
+{
+	if (out_linear)
+		return (c <= 0.04045) ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+	return c;
+}
+
+// Teammate teal on Valorant's minimap: rings and arrows are ~(92,235,199): hue ~165, saturation
+// 0.54-0.63, brightness >= 0.85. Spawn barriers share the hue but are duller (saturation <= 0.41,
+// darker); teal game scenery behind the minimap is far more saturated (~(0,212,173), sat 0.8-1).
+// Both score 0 here. Returns 0..1.
+float tealness(float3 c)
+{
+	float mx = max(c.r, max(c.g, c.b));
+	float mn = min(c.r, min(c.g, c.b));
+	float ch = mx - mn;
+	if (ch < 1e-3 || c.g < mx)
+		return 0.0;
+	float sat = ch / mx;
+	float hf = (c.b - c.r) / ch;   // 0 = green (hue 120), 1 = cyan (hue 180); the icons sit at ~0.75
+	return smoothstep(0.44, 0.50, sat) * (1.0 - smoothstep(0.68, 0.74, sat))
+		* smoothstep(0.76, 0.82, mx) * smoothstep(0.60, 0.68, hf) * (1.0 - smoothstep(0.84, 0.90, hf));
+}
+
+// Teal, partly covered: tealness for a bilinear sample that may be half ring, half map (gray
+// floor, dark wall or yellow site), so a march along a ray can't slip past the 1 px ring.
+float teal_soft(float3 c)
+{
+	float mx = max(c.r, max(c.g, c.b));
+	float mn = min(c.r, min(c.g, c.b));
+	float ch = mx - mn;
+	if (ch < 1e-3 || c.g < mx)
+		return 0.0;
+	float sat = ch / mx;
+	float hf = (c.b - c.r) / ch;
+	return smoothstep(0.28, 0.35, sat) * (1.0 - smoothstep(0.74, 0.80, sat)) * smoothstep(0.14, 0.20, c.g - c.r)
+		* smoothstep(0.38, 0.45, hf) * (1.0 - smoothstep(0.88, 0.95, hf));
+}
+
+// Teal under a vision cone: the cone's light gray washes a teammate's arrow out to a pale cyan
+// (~150,213,200). Only used right next to an icon that was found.
+float pale_teal(float3 c)
+{
+	float mx = max(c.r, max(c.g, c.b));
+	float mn = min(c.r, min(c.g, c.b));
+	float ch = mx - mn;
+	if (ch < 1e-3 || c.g < mx - 0.02)
+		return 0.0;
+	float sat = ch / mx;
+	float hf = (c.b - c.r) / ch;
+	return smoothstep(0.66, 0.72, mx) * smoothstep(0.14, 0.18, sat) * smoothstep(0.45, 0.55, hf) * (1.0 - smoothstep(0.92, 1.0, hf));
+}
+
+float greyness(float3 c)
+{
+	return 1.0 - smoothstep(0.012, 0.03, max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)));
+}
+
+// Vision cones: colorless light gray wedges that add ~+63/255 to the map under them: the floor
+// (118) -> ~181, the raised floor (~138-146) -> ~201-209. Your own cone is ~181 too on some maps and
+// ~208 on others (up to ~225 next to your marker). 1 for colorless grays from just above the floor
+// (so a cone's soft edge goes too; flattening the floor itself changes nothing) up to ~205 (keep_own)
+// or ~220 (all cones); darker grays and the white outlines (~248) score 0.
+float coneness(float3 c)
+{
+	float mx = max(c.r, max(c.g, c.b));
+	float hi = keep_own ? 0.806 : 0.88;
+	return greyness(c) * smoothstep(0.466, 0.48, mx) * (1.0 - smoothstep(hi - 0.01, hi + 0.01, mx));
+}
+
+// The body of a vision cone: a cone gray (~181 over the floor, ~201 over the raised floor; all
+// cones: ~196-225 too) with hard edges. Its neighbours 3 px away all round are either the same gray
+// (the body) or clearly something else (floor, raised floor, an outline, a wall, an icon): a step.
+// A smooth game gradient behind the map (glare, fog) passes through those grays too, but as a ramp:
+// 3 px away it is a few levels off, which no cone ever is. So: flat 4 px away all round, or (a cone
+// in a narrow corridor, never flat all round) at least 3 of 8 neighbours 3 px away the same and none
+// a near miss, with the map's floor gray or a white outline within ~8 px (textured game glare
+// behind the map can have steps too, but not those). A slow ramp (a glare brightening <1 level per
+// pixel) looks flat up close, but 10 px away it is several levels off on two sides; a cone there
+// is the same gray or a clear step.
+float cone_body(float2 q)
+{
+	float3 c = rgb_at0(q);
+	float mx = max(c.r, max(c.g, c.b));
+	float lvl = max(1.0 - smoothstep(0.016, 0.028, abs(mx - 0.7098)), 1.0 - smoothstep(0.012, 0.02, abs(mx - 0.792)));
+	if (!keep_own)
+		lvl = max(lvl, smoothstep(0.755, 0.775, mx) * (1.0 - smoothstep(0.88, 0.90, mx)));
+	lvl *= greyness(c);
+	if (lvl <= 0.0)
+		return 0.0;
+	float ramp = 0.0;
+	for (int f = 0; f < 4; f++) {
+		float2 v = float2(cos(float(f) * (TAU / 4.0)), sin(float(f) * (TAU / 4.0))) * 10.0 * k;
+		float3 w = rgb_at0(q + v);
+		float dw = abs(max(w.r, max(w.g, w.b)) - mx);
+		ramp += smoothstep(0.012, 0.02, dw) * (1.0 - smoothstep(0.045, 0.06, dw)) * greyness(w);
+	}
+	lvl *= 1.0 - smoothstep(1.2, 1.8, ramp);
+	if (lvl <= 0.0)
+		return 0.0;
+	float d4 = 0.0;
+	for (int a = 0; a < 4; a++) {
+		float2 v = float2(cos(float(a) * (TAU / 4.0)), sin(float(a) * (TAU / 4.0))) * 4.0 * k;
+		float3 w = rgb_at0(q + v);
+		d4 = max(d4, abs(max(w.r, max(w.g, w.b)) - mx));
+	}
+	float flat = 1.0 - smoothstep(0.012, 0.019, d4);   // a few levels of video noise; a ramp is ~6+
+	if (flat > 0.5)
+		return lvl * flat;
+	float same = 0.0;
+	float miss = 0.0;
+	for (int i = 0; i < 8; i++) {
+		float2 u = float2(cos(float(i) * (TAU / 8.0)), sin(float(i) * (TAU / 8.0))) * 3.0 * k;
+		float3 o = rgb_at0(q + u);
+		float d = abs(max(o.r, max(o.g, o.b)) - mx);
+		float sm = 1.0 - smoothstep(0.010, 0.015, d);
+		same += sm;
+		miss = max(miss, (1.0 - sm) * (1.0 - smoothstep(0.035, 0.05, d)) * greyness(o));
+	}
+	float stp = smoothstep(2.5, 3.5, same) * (1.0 - miss);
+	if (stp <= 0.0)
+		return lvl * flat;
+	float onmap = 0.0;
+	[loop] for (int j = 0; j < 16 && onmap < 0.5; j++) {
+		float2 e = float2(cos(float(j) * (TAU / 8.0)), sin(float(j) * (TAU / 8.0))) * (j < 8 ? 5.0 : 8.0) * k;
+		float3 o = rgb_at0(q + e);
+		float om = max(o.r, max(o.g, o.b));
+		onmap = max(onmap, greyness(o) * max(1.0 - smoothstep(0.008, 0.016, abs(om - FLOOR_GREY.r)), smoothstep(0.93, 0.96, om)));
+	}
+	return lvl * max(flat, stp * onmap);
+}
+
+// A cone pixel: a cone gray (coneness) that is a cone's flat body or within ~6 px of one (its soft
+// edge, and the body right next to outlines, where it isn't flat all round).
+float cone_px(float2 px, float3 c)
+{
+	float m = coneness(c);
+	if (m <= 0.0)
+		return 0.0;
+	float b = cone_body(px);
+	[loop] for (int r = 1; r <= 4 && b < 0.5; r++) {
+		for (int i = 0; i < 8; i++) {
+			float2 u = float2(cos(float(i) * (TAU / 8.0)), sin(float(i) * (TAU / 8.0))) * (1.5 * float(r)) * k;
+			b = max(b, cone_body(px + u));
+		}
+	}
+	return m * b;
+}
+
+// Your own cone's body (keep_own): the colorless grays above the teammates' cones (and above their
+// ~201-205 over the raised floor).
+float own_cone(float3 c)
+{
+	return greyness(c) * smoothstep(0.806, 0.818, max(c.r, max(c.g, c.b))) * (1.0 - smoothstep(0.90, 0.93, c.g));
+}
+
+// Vision cones over a bombsite: the cone adds ~+63/255 to what is under it (floor 118 -> 181), so
+// on a site's yellow it is a pale yellow: (~154,156,132) -> (~218,220,196) on one map,
+// (~150,150,120) -> (~212,212,182) on another. Green at or just above red, blue ~24-32 below green.
+// 1 for that color and the soft edge between it and the site; the site itself, beige game behind
+// the map (red above green) and yellow icons (far more saturated) score 0.
+// Your own cone adds ~+90 (~240-246): kept when keep_own.
+float cone_site(float3 c)
+{
+	float hi = keep_own ? 0.91 : 0.99;
+	return (1.0 - smoothstep(0.02, 0.03, abs(c.g - c.r - 0.004))) * (1.0 - smoothstep(0.04, 0.055, abs(c.g - c.b - 0.106)))
+		* smoothstep(0.62, 0.66, c.g) * (1.0 - smoothstep(hi - 0.02, hi + 0.02, c.g));
+}
+
+// The flat body of a cone over a site (as cone_body: the same 4 px away all round).
+float site_body(float2 q)
+{
+	float3 c = rgb_at0(q);
+	// teammates' cones: green ~0.83-0.86 (the site's yellow + 0.247); all cones: your own's ~0.94-0.97 too
+	float lvl = smoothstep(0.77, 0.79, c.g) * (1.0 - smoothstep(0.885, 0.90, c.g));
+	if (!keep_own)
+		lvl = max(lvl, smoothstep(0.885, 0.90, c.g) * (1.0 - smoothstep(0.98, 0.995, c.g)));
+	lvl *= cone_site(c);
+	if (lvl <= 0.0)
+		return 0.0;
+	float d = 0.0;
+	for (int i = 0; i < 4; i++) {
+		float2 u = float2(cos(float(i) * (TAU / 4.0)), sin(float(i) * (TAU / 4.0))) * 4.0 * k;
+		d = max(d, abs(rgb_at0(q + u).g - c.g));
+	}
+	return lvl * (1.0 - smoothstep(0.008, 0.014, d));
+}
+
+// A site-cone pixel: its body, or its color within ~6 px of the body (soft edge).
+float cone_site_px(float2 px, float3 c)
+{
+	float m = cone_site(c);
+	if (m <= 0.0)
+		return 0.0;
+	float b = site_body(px);
+	[loop] for (int r = 1; r <= 4 && b < 0.5; r++) {
+		for (int i = 0; i < 8; i++) {
+			float2 u = float2(cos(float(i) * (TAU / 8.0)), sin(float(i) * (TAU / 8.0))) * (1.5 * float(r)) * k;
+			b = max(b, site_body(px + u));
+		}
+	}
+	return m * b;
+}
+
+// Hide cones at strength s: the cone's +0.247 taken off (so the floor goes back to the floor gray
+// and the raised floor to its own gray; a soft edge no lower than the floor), and on a site, off the
+// yellow (its soft edge down to ~0.59, about the darkest site green).
+// With keep_own, the soft edge of your own cone (grays between the floor and its body, right next
+// to its body) stays too.
+float3 uncone(float2 px, float3 c, float s)
+{
+	float m = cone_px(px, c);
+	if (keep_own && m > 0.0) {
+		// Own cone body 1.5 and 3 px away in the same direction (a wedge, not the 1-2 px soft edge
+		// of a white outline, whose grays look the same).
+		float near = 0.0;
+		for (int i = 0; i < 8; i++) {
+			float2 u = float2(cos(float(i) * (TAU / 8.0)), sin(float(i) * (TAU / 8.0))) * k;
+			near = max(near, min(own_cone(rgb_at0(px + u * 1.5)), own_cone(rgb_at0(px + u * 3.0))));
+		}
+		m *= 1.0 - near;
+	}
+	c = lerp(c, saturate(c - clamp(max(c.r, max(c.g, c.b)) - FLOOR_GREY.r, 0.0, 0.247)), m * s);
+	return lerp(c, saturate(c - clamp(c.g - 0.59, 0.0, 0.247)), cone_site_px(px, c) * s);
+}
+
+// ---------------------------------------------------------------- boundary (blend)
+
+// Boundary point i on a circle just outside the ring: xy = position, z = 1 if usable.
+float3 bpoint(int i)
+{
+	float a = (float(i) + 0.5) * (TAU / float(NB));
+	float2 q = centre + float2(cos(a), sin(a)) * (radius + 15.0 * k);
+	return float3(q, in_source(q, 8.0 * k) ? 1.0 : 0.0);
+}
+
+float4 PSBoundary(VertData v_in) : TARGET
+{
+	int i = int(v_in.uv.x * float(NB));
+	float3 b = bpoint(i);
+	if (v_in.uv.y > 0.5)
+		return float4(b.xy, 0.0, 1.0);
+	// A wide soft average (9 bilinear taps over ~15 px), so thin bright details (sky gaps, wires,
+	// leaves) don't flicker into the fill; the innermost tap stays ~3 px outside the ring.
+	float o = 7.0 * k;
+	float od = 5.0 * k;
+	float3 c = rgb_at(b.xy) * 2.0
+		+ rgb_at(b.xy + float2(o, 0.0)) + rgb_at(b.xy - float2(o, 0.0))
+		+ rgb_at(b.xy + float2(0.0, o)) + rgb_at(b.xy - float2(0.0, o))
+		+ rgb_at(b.xy + float2(od, od)) + rgb_at(b.xy - float2(od, od))
+		+ rgb_at(b.xy + float2(od, -od)) + rgb_at(b.xy - float2(od, -od));
+	c *= 0.1;
+	// Temporal smoothing: glide toward this frame's color instead of jumping to it.
+	float4 prev = bnd_prev.Sample(pt, float2(v_in.uv.x, 0.25));
+	if (prev.a > 0.5)
+		c = lerp(prev.rgb, c, bnd_alpha);
+	return float4(c, b.z);
+}
+
+// ---------------------------------------------------------------- 1/8 copy
+
+// Region -> 1/8 size: alpha = the most teammate teal (soft, so thin rings count) in the 8x8 block
+// and the blocks around it (24x24 px), over 144 bilinear taps that between them see every pixel.
+float4 PSDown(VertData v_in) : TARGET
+{
+	float2 c = (floor(v_in.uv * reg_size / 8.0) * 8.0 + 4.0);
+	float tl = 0.0;
+	for (int j = 0; j < 12; j++) {
+		for (int i = 0; i < 12; i++) {
+			float3 s4 = image.SampleLevel(lin, (c + float2(float(i) * 2.0 - 11.0, float(j) * 2.0 - 11.0)) / reg_size, 0.0).rgb;
+			tl = max(tl, max(tealness(s4), teal_soft(s4)));
+		}
+	}
+	return float4(0.0, 0.0, 0.0, tl);
+}
+
+// Is there teammate teal within `n` + 1 blocks of uv (the 1/8 copy already reaches 1 block out)?
+float teal_near(float2 uv, int n)
+{
+	float2 cs = 8.0 / reg_size;
+	float zw = 0.0;
+	for (int j = -n; j <= n; j++)
+		for (int i = -n; i <= n; i++)
+			zw = max(zw, small.SampleLevel(pt, uv + float2(float(i), float(j)) * cs, 0.0).a);
+	return zw;
+}
+
+// ---------------------------------------------------------------- teammate icons
+
+#define CAND_DIRS 16
+
+// The spike's saturated yellow (its icon is drawn over teammates' icons).
+float own_yellow(float3 c)
+{
+	return smoothstep(0.55, 0.65, min(c.r, c.g)) * (1.0 - smoothstep(0.45, 0.55, c.b / max(min(c.r, c.g), 1e-3)));
+}
+
+// Your own agent icon's pale yellow ring (~240,240,140).
+float own_ring(float3 c)
+{
+	float m = min(c.r, c.g);
+	float q = c.b / max(m, 1e-3);   // pale: not the spike's saturated yellow
+	return smoothstep(0.78, 0.84, m) * (1.0 - smoothstep(0.05, 0.08, abs(c.r - c.g))) * (1.0 - smoothstep(0.72, 0.80, q)) * smoothstep(0.45, 0.55, q);
+}
+
+// Part of your own agent icon (its pale ring): on it, right next to it, or enclosed by it (your
+// portrait).
+bool own_icon(float2 px)
+{
+	float3 c0 = rgb_at0(px);
+	if (own_ring(c0) > 0.5)
+		return true;
+	int sides = 0;
+	for (int i = 0; i < 8; i++) {
+		float2 u = float2(cos(float(i) * (TAU / 8.0)), sin(float(i) * (TAU / 8.0))) * k;
+		float3 c1 = rgb_at0(px + u * 1.5);
+		if (own_ring(c1) > 0.5)
+			return true;
+		[loop] for (int s = 2; s <= 10; s++) {
+			float3 cs = rgb_at0(px + u * float(s));
+			if (own_ring(cs) > 0.5) {
+				sides += 1;
+				break;
+			}
+		}
+	}
+	return sides >= 6;
+}
+
+// The spike's icon (a saturated yellow triangle with a dark glyph): on its yellow, within ~2 px of
+// it (its dark outline), or enclosed by it on 6 of 8 sides (the glyph). Most pixels have no yellow
+// within 5 px and stop after 17 fetches.
+bool spike(float2 px)
+{
+	bool near = own_yellow(rgb_at0(px)) > 0.5;
+	for (int i = 0; i < 16; i++) {
+		float an = float(i) * (TAU / 8.0);
+		float2 u = float2(cos(an), sin(an)) * (i < 8 ? 2.0 : 4.5) * k;
+		near = near || own_yellow(rgb_at0(px + u)) > 0.5;
+	}
+	if (!near)
+		return false;
+	int sides = 0;
+	for (int d = 0; d < 8; d++) {
+		float2 u = float2(cos(float(d) * (TAU / 8.0)), sin(float(d) * (TAU / 8.0))) * k;
+		if (own_yellow(rgb_at0(px + u)) > 0.5 || own_yellow(rgb_at0(px + u * 2.0)) > 0.5)
+			return true;
+		[loop] for (int s = 3; s <= 10; s++) {
+			if (own_yellow(rgb_at0(px + u * float(s))) > 0.5) {
+				sides += 1;
+				break;
+			}
+		}
+	}
+	return sides >= 6;
+}
+#define TEAL_HIT 0.4
+
+// Your own icon's ring, loosely (its pale yellow, ~(216-235, 219-238, 145-199), turns paler where
+// it is squeezed between other icons): yellowish but not saturated (the spike's yellow is),
+// green not below red, bright.
+float own_ring_loose(float3 c)
+{
+	float m = min(c.r, c.g);
+	float q = c.b / max(m, 1e-3);
+	return (m > 0.74 && c.g > c.r - 0.02 && abs(c.r - c.g) < 0.07 && c.b < m - 0.04 && q < 0.93 && q > 0.5) ? 1.0 : 0.0;
+}
+
+// Your own agent icon on a player-centred minimap: a disc at the centre (pale yellow ring ~6-8.5 px
+// out at the default size) with its pointed tip straight up (the minimap turns with you). It is drawn
+// over teammates' icons. True where it stays: its portrait (~7.5 px), and its ring and tip where they
+// show their pale yellow. Only when that ring is seen around the centre (minimap centred on you).
+bool own_keep(float2 px)
+{
+	float sc = radius / 210.5;
+	float2 p = (px - centre) / sc;
+	float rp = length(p);
+	if (rp > 9.0 && length(p - float2(0.0, -8.0)) > 6.0)
+		return false;
+	if (rp > 7.6 && own_ring_loose(rgb_at0(px)) < 0.5)
+		return false;
+	float hits = 0.0;
+	for (int i = 0; i < 16; i++) {
+		float an = (float(i) + 0.5) * (TAU / 16.0);
+		float2 u = float2(cos(an), sin(an)) * sc;
+		float h = 0.0;
+		for (int j = 0; j < 4; j++) {
+			float2 q = centre + u * (6.1 + float(j));
+			float r = own_ring_loose(rgb_at0(q));
+			if (r > 0.5) {   // the spike's soft edge is pale yellow too: not next to its yellow
+				float sat = 0.0;
+				for (int d = 0; d < 4; d++) {
+					float2 v = float2(d == 0 ? 2.0 : (d == 1 ? -2.0 : 0.0), d == 2 ? 2.0 : (d == 3 ? -2.0 : 0.0)) * k;
+					sat = max(sat, own_yellow(rgb_at0(q + v)));
+				}
+				r *= 1.0 - step(0.5, sat);
+			}
+			h = max(h, r);
+		}
+		hits += h;
+	}
+	// alone ~15 of 16; squeezed in a spawn stack, half hidden and paler, 4-7; a stack of teammates
+	// over the centre (no own icon) <= 2; off-centre maps 0
+	return hits >= 4.0;
+}
+
+// Icon center candidates, at 1/2 size. A teammate icon is a portrait inside a thin teal ring with a
+// teal arrow on it. From a point inside, 16 rays march out (1/2 px steps) to the first teal: from
+// the icon's center most of them meet it at the same distance (the ring's inner edge; the rest may
+// stop early on a teal bit of portrait or late through a gap). The distance that most rays agree on
+// is the ring radius, the rays that agree must come from all around (not one arc), and how far
+// their distances lean one way moves the center to sub-pixel accuracy.
+// rgba = center (region px), ring inner radius (px), score (share of rays that agree; 0 = none).
+float4 PSCand(VertData v_in) : TARGET
+{
+	float2 px = reg_origin + v_in.uv * reg_size;
+	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
+	if (!(st.r > 0.5 || st.b > 0.0) || length(px - centre) > radius + 3.0 * k)   // icons pinned to the rim sit on it
+		return float4(0.0, 0.0, 0.0, 0.0);
+	if (teal_near(v_in.uv, 1) < 0.3)
+		return float4(0.0, 0.0, 0.0, 0.0);
+	if (teal_soft(rgb_at0(px)) > TEAL_HIT)   // on the ring or arrow itself
+		return float4(0.0, 0.0, 0.0, 0.0);
+
+	float stp = 0.5 * k;
+	float d[CAND_DIRS];
+	float thin[CAND_DIRS];   // the teal ends within ~3 px (a ring line, not teal game scenery)
+	for (int i = 0; i < CAND_DIRS; i++) {
+		float an = (float(i) + 0.5) * (TAU / float(CAND_DIRS));
+		float2 u = float2(cos(an), sin(an)) * stp;
+		float prev = 0.0;
+		d[i] = -1.0;
+		thin[i] = 0.0;
+		for (int s = 1; s <= 64; s++) {
+			float3 cs = rgb_at0(px + u * float(s));
+			if (own_yellow(cs) > 0.5) {
+				d[i] = -2.0;   // covered by the spike's icon: neither for nor against
+				break;
+			}
+			float v = teal_soft(cs);
+			if (v > TEAL_HIT) {
+				d[i] = (float(s) - (v - TEAL_HIT) / max(v - prev, 1e-3)) * stp;
+				thin[i] = teal_soft(rgb_at0(px + u * (float(s) + 6.0))) < 0.25 ? 1.0 : 0.0;
+				break;
+			}
+			prev = v;
+		}
+	}
+	// The distance most rays agree on.
+	float best_n = 0.0;
+	float best_d = 0.0;
+	for (int a = 0; a < CAND_DIRS; a++) {
+		if (d[a] <= 0.0)
+			continue;
+		float tol = 0.75 * k + 0.1 * d[a];
+		float n = 0.0;
+		float sum = 0.0;
+		for (int b = 0; b < CAND_DIRS; b++) {
+			if (d[b] > 0.0 && abs(d[b] - d[a]) <= tol) {
+				n += 1.0;
+				sum += d[b];
+			}
+		}
+		if (n > best_n) {
+			best_n = n;
+			best_d = sum / n;
+		}
+	}
+	float seen = 0.0;
+	for (int o = 0; o < CAND_DIRS; o++)
+		seen += d[o] > -1.5 ? 1.0 : 0.0;
+	// A ring the size of a teammate icon's (inner radius ~6.5 px at the default minimap size, scaling
+	// with it) may be half hidden under the icons stacked on it (spawn, a stack on site): then 6 of
+	// the uncovered rays agreeing is enough. Any other size needs half of them.
+	float ricon = 6.5 * radius / 210.5;
+	bool iconlike = abs(best_d - ricon) < 1.5 * k;
+	if (best_n < (iconlike ? max(0.36 * seen, 5.5) : max(0.53 * seen, 5.5)) || best_d < 2.5 * k)
+		return float4(0.0, 0.0, 0.0, 0.0);
+	float tol2 = 0.75 * k + 0.1 * best_d;
+	float n2 = 0.0;
+	float sum2 = 0.0;
+	float2 res = float2(0.0, 0.0);
+	for (int c2 = 0; c2 < CAND_DIRS; c2++) {
+		if (d[c2] > 0.0 && abs(d[c2] - best_d) <= tol2) {
+			float an = (float(c2) + 0.5) * (TAU / float(CAND_DIRS));
+			n2 += 1.0;
+			sum2 += d[c2];
+			res += float2(cos(an), sin(an));
+		}
+	}
+	float rho = sum2 / n2;
+	float nthin = 0.0;
+	for (int t2 = 0; t2 < CAND_DIRS; t2++)
+		nthin += (d[t2] > 0.0 && abs(d[t2] - best_d) <= tol2) ? thin[t2] : 0.0;
+	if (nthin < 0.6 * n2)   // teal that goes on: game scenery, not a ring
+		return float4(0.0, 0.0, 0.0, 0.0);
+	float2 off = float2(0.0, 0.0);
+	float var = 0.0;
+	for (int e = 0; e < CAND_DIRS; e++) {
+		if (d[e] > 0.0 && abs(d[e] - best_d) <= tol2) {
+			float an = (float(e) + 0.5) * (TAU / float(CAND_DIRS));
+			off += (d[e] - rho) * float2(cos(an), sin(an));
+			var += (d[e] - rho) * (d[e] - rho);
+		}
+	}
+	float spread = length(res) / n2;   // 0 = all around, 1 = one direction
+	if (spread > (iconlike ? 0.8 : 0.55))   // a half-hidden ring's rays all come from its open side
+		return float4(0.0, 0.0, 0.0, 0.0);
+	float2 delta = clamp(2.0 * off / n2, -2.0 * k, 2.0 * k);
+	float score = n2 / float(CAND_DIRS) - 0.05 * sqrt(var / n2) / k - 0.2 * spread;
+	return float4(px + delta - reg_origin, rho, max(score, 0.01));
+}
+
+// The best candidate of each 8x8 block (4x4 candidates).
+float4 PSCells(VertData v_in) : TARGET
+{
+	float2 hs = 2.0 / reg_size;   // one candidate texel in uv
+	float4 best = float4(0.0, 0.0, 0.0, 0.0);
+	for (int j = 0; j < 4; j++) {
+		for (int i = 0; i < 4; i++) {
+			float4 c = cand_tex.SampleLevel(pt, v_in.uv + (float2(float(i), float(j)) - 1.5) * hs, 0.0);
+			if (c.a > best.a)
+				best = c;
+		}
+	}
+	return best;
+}
+
+// Hide teammates: how much this pixel belongs to a teammate icon (0..1). Every icon found nearby
+// covers its whole disc (ring included, with its soft edge and a pixel to spare) and the teal
+// around it (its arrow, up to ~2 radii out, and up to ~3 px around the teal); teammate teal anywhere
+// else is covered too.
+float mate_mask(float2 px)
+{
+	float2 uv = (px - reg_origin) / reg_size;
+	if (spike(px))   // shows who carries it (or where it lies)
+		return 1.0;
+	if (teal_near(uv, 1) < 0.3)
+		return 0.0;
+	// Past the ring (icons pinned to the rim) only around icons that were found: the game behind can
+	// be teal there.
+	bool inside = length(px - centre) < radius - 2.0 * k;
+	float te = 0.0;
+	float ts = 0.0;
+	for (int i = 0; i < 17; i++) {
+		float an = float(i) * (TAU / 8.0);
+		float rr = i < 8 ? 1.5 : 3.0;
+		float3 c = rgb_at0(px + (i < 16 ? float2(cos(an), sin(an)) * rr * k : float2(0.0, 0.0)));
+		te = max(te, tealness(c));
+		ts = max(ts, max(teal_soft(c), pale_teal(c)));
+	}
+	float z = inside ? smoothstep(0.25, 0.55, te) : 0.0;
+	float arrow = inside ? smoothstep(0.2, 0.45, ts) : 0.0;
+	if (own_keep(px)) {
+		// your icon is drawn over teammates': it stays, only teal on it goes
+		float3 c0 = rgb_at0(px);
+		return smoothstep(0.25, 0.45, max(tealness(c0), teal_soft(c0)));
+	}
+	float2 q = px - reg_origin;
+	float2 cs = 8.0 / reg_size;
+	for (int j = -6; j <= 6; j++) {
+		for (int i2 = -6; i2 <= 6; i2++) {
+			float4 ic = cells_tex.SampleLevel(pt, uv + float2(float(i2), float(j)) * cs, 0.0);
+			if (ic.a > 0.0) {
+				float dd = length(q - ic.xy);
+				float ro = ic.z * 1.3 + 2.0 * k;   // past the ring's outer soft edge
+				z = max(z, 1.0 - smoothstep(ro, ro + k, dd));
+				if (dd < ic.z * 2.2 + 3.0 * k)
+					z = max(z, arrow);
+			}
+		}
+	}
+	return z;
+}
+
+// Blend: the color of the game around the minimap at this pixel (Shepard interpolation of the 48
+// boundary colors, weights 1/d^2), plus optional mirrored edge texture and a little grain.
+float3 blend_fill(float2 px, float2 p, float r, float Rc)
+{
+	float3 acc = float3(0.0, 0.0, 0.0);
+	float ws = 1e-12;
+	float soft = 400.0 * k * k;
+	for (int i = 0; i < NB; i++) {
+		float2 tc = float2((float(i) + 0.5) / float(NB), 0.25);
+		float4 c = bnd.Sample(pt, tc);
+		if (c.a > 0.5) {
+			float2 dv = px - bnd.Sample(pt, float2(tc.x, 0.75)).xy;
+			float w = 1.0 / (dot(dv, dv) + soft);
+			acc += c.rgb * w;
+			ws += w;
+		}
+	}
+	float3 rgb = acc / ws;
+	float band = 44.0 * k;
+	if (detail > 0.0 && r > Rc - band && r > 1.0) {
+		float2 q = centre + p / r * (2.0 * Rc + 4.0 * k - r);
+		if (in_source(q, 8.0 * k)) {
+			float o = 6.0 * k;
+			float3 hp = rgb_at(q) - 0.25 * (rgb_at(q + float2(o, 0.0)) + rgb_at(q - float2(o, 0.0)) + rgb_at(q + float2(0.0, o)) + rgb_at(q - float2(0.0, o)));
+			rgb += hp * detail * smoothstep(Rc - band, Rc - 4.0 * k, r);
+		}
+	}
+	return saturate(rgb + (hash12(px + frac(t * 7.31) * 113.0) - 0.5) * 0.006);
+}
+
+// Blend: what shows through below 100%, blurred. Wide blurs are made beforehand at reduced size
+// (Half + Gauss) and cost one bilinear tap here; tiny ones are a 9-tap tent over the full-size map.
+float3 blurred_under(float2 px)
+{
+	float m = blur_px + 4.0 * k;
+	float2 sp = clamp(px, float2(m, m), src_size - m);   // keep the blur off the black outside the frame
+	float2 uv = (sp - reg_origin) / reg_size;
+	if (blur_mode > 1.5)
+		return blur_small.Sample(lin, uv).rgb;
+	float2 o = blur_px / reg_size;
+	float3 c = clean.Sample(lin, uv).rgb * 4.0
+		+ (clean.Sample(lin, uv + float2(o.x, 0.0)).rgb + clean.Sample(lin, uv - float2(o.x, 0.0)).rgb
+		 + clean.Sample(lin, uv + float2(0.0, o.y)).rgb + clean.Sample(lin, uv - float2(0.0, o.y)).rgb) * 2.0
+		+ clean.Sample(lin, uv + o).rgb + clean.Sample(lin, uv - o).rgb
+		+ clean.Sample(lin, uv + float2(o.x, -o.y)).rgb + clean.Sample(lin, uv - float2(o.x, -o.y)).rgb;
+	return c * (1.0 / 16.0);
+}
+
+// Your image over the minimap: premultiplied rgb + alpha. Cut to the ring, it covers the ring's
+// square (cropped to its middle); whole, it fits inside it. Antialiased edges either way.
+float4 image_layer(float2 p, float r, float Rc)
+{
+	float D = 2.0 * Rc * img_scale;
+	float a = img_size.x / max(img_size.y, 1.0);
+	bool wide = a >= 1.0;
+	float2 sz = img_round ? (wide ? float2(D * a, D) : float2(D, D / a)) : (wide ? float2(D, D / a) : float2(D * a, D));
+	float2 uv = p / sz + 0.5;
+	float2 e = min(uv, 1.0 - uv) * sz;   // px to the picture's edge
+	float cov = saturate(min(e.x, e.y) + 0.5);
+	if (img_round)
+		cov *= saturate(D * 0.5 - r + 0.5);
+	if (cov <= 0.0)
+		return float4(0.0, 0.0, 0.0, 0.0);
+	// A big picture is shrunk a lot: 4 bilinear taps a quarter of a pixel apart soften that.
+	float2 o = 0.25 / sz;
+	float4 c = (overlay.Sample(lin, uv + float2(o.x, o.y)) + overlay.Sample(lin, uv + float2(-o.x, o.y))
+		  + overlay.Sample(lin, uv + float2(o.x, -o.y)) + overlay.Sample(lin, uv - o)) * 0.25;
+	return c * cov;
+}
+
+// The probe ring (cyan) and each probe: green = strong, yellow = weak, red = none.
+float debug_ring(float2 p, inout float3 rgb)
+{
+	float r = length(p);
+	float ang = atan2(p.y, p.x);
+	float m = saturate(0.8 - abs(r - radius));
+	rgb = lerp(rgb, float3(0.2, 0.9, 1.0), m);
+	int i = int(floor(frac(ang / TAU) * float(PROBES)));
+	float pa = (float(i) + 0.5) * (TAU / float(PROBES));
+	float dm = saturate(5.0 * k - length(p - float2(cos(pa), sin(pa)) * radius) + 0.5);
+	if (dm > 0.0) {
+		float2 hit = probe(i);
+		float3 dc = hit.x > 0.5 ? float3(0.2, 1.0, 0.3) : (hit.y > 0.5 ? float3(1.0, 0.85, 0.2) : float3(1.0, 0.2, 0.2));
+		rgb = lerp(rgb, dc, dm);
+	}
+	return max(m, dm);
+}
+
+// ---------------------------------------------------------------- combined
+
+// The teammate mask, held over time: r = the held value, g = how long ago (0..1 of MATE_SPAN) it
+// was last seen at least that strong, b = the mask to use: this frame's, or the held one while
+// it lasts (full for MATE_HOLD s, then easing out). Last frame's mask is read at its own region
+// position, as the region can move.
+float4 PSMask(VertData v_in) : TARGET
+{
+	float2 px = reg_origin + v_in.uv * reg_size;
+	float z = 0.0;
+	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
+	if ((st.r > 0.5 || st.b > 0.0) && length(px - centre) < radius + 14.0 * k)
+		z = mate_mask(px);
+	float peak = 0.0;
+	float age = MATE_SPAN;
+	if (mask_valid > 0.5) {
+		float2 q = (px - mask_origin) / mask_size;
+		if (q.x >= 0.0 && q.y >= 0.0 && q.x <= 1.0 && q.y <= 1.0) {
+			float4 m = mask_prev.Sample(pt, q);
+			peak = m.r;
+			age = m.g * MATE_SPAN;
+		}
+	}
+	age += dt;
+	float held = peak * (1.0 - smoothstep(MATE_HOLD, MATE_SPAN, age));
+	// Hold only where teammate teal is still close (within ~7.5 px, the farthest any covered pixel of
+	// an icon is from its ring): an icon missed for a frame still has its ring there, while the
+	// places icons just left do not. A looser test left wide trails behind icons when the minimap
+	// turns, and the fill carried the dark game around the map across those big holes.
+	if (held > 0.0) {
+		float near = 0.0;
+		[loop] for (int i = 0; i < 48; i++) {
+			float an = float(i) * (TAU / 16.0) + float(i / 16) * 0.2;
+			float rr = (2.5 + 2.5 * float(i / 16)) * k;
+			float3 c = rgb_at0(px + float2(cos(an), sin(an)) * rr);
+			// pale cyan too: a ring's soft edge blended into the game behind (b ~ g; not the
+			// saturated teal of game scenery, which has next to no red)
+			float cy = (c.g - c.r > 0.12 && c.b - c.r > 0.08 && abs(c.g - c.b) < 0.12 && c.r > 0.3) ? 1.0 : 0.0;
+			near = max(near, max(max(tealness(c), teal_soft(c)), cy));
+		}
+		held *= smoothstep(0.2, 0.4, near) * smoothstep(0.2, 0.4, teal_near(v_in.uv, 1));
+	}
+	if (z >= held) {
+		peak = z;
+		age = 0.0;
+	}
+	if (own_keep(px))
+		held = min(held, z);
+	return float4(peak, saturate(age / MATE_SPAN), max(z, held), 1.0);
+}
+
+// Layers 1 (cones) and 2 (teammates) over the whole region; alpha = 1 - teammate mask (debug).
+float4 PSClean(VertData v_in) : TARGET
+{
+	float2 px = reg_origin + v_in.uv * reg_size;
+	float3 col = rgb_pt(px);
+	float z = 0.0;
+	// Idle (no minimap, nothing fading out): a plain copy, one fetch per pixel.
+	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
+	float rr = length(px - centre);
+	if ((st.r > 0.5 || st.b > 0.0) && rr < radius + 14.0 * k) {
+		if (s_cones > 0.0 && rr < radius - 2.0 * k)
+			col = uncone(px, col, s_cones);
+		if (s_mates > 0.0 && mask_valid > 0.5) {
+			z = mask_tex.Sample(pt, v_in.uv).b;   // painted over by the Paint pass
+			// close narrow gaps between holes (a teammate squeezed in a stack, its ring hidden by
+			// the icons and the spike around it): masked 3-5 px away on both sides
+			if (z < 0.5) {
+				float zc = 0.0;
+				for (int d = 0; d < 4; d++) {
+					float an = float(d) * (3.14159265 / 4.0);
+					float2 du = float2(cos(an), sin(an)) * k / reg_size;
+					float za = max(mask_tex.SampleLevel(pt, v_in.uv + du * 3.0, 0.0).b, mask_tex.SampleLevel(pt, v_in.uv + du * 5.0, 0.0).b);
+					float zb = max(mask_tex.SampleLevel(pt, v_in.uv - du * 3.0, 0.0).b, mask_tex.SampleLevel(pt, v_in.uv - du * 5.0, 0.0).b);
+					zc = max(zc, min(za, zb));
+				}
+				if (zc > 0.5 && !own_keep(px))
+					z = max(z, zc);
+			}
+		}
+		if (z > 0.0 && own_icon(px) && !spike(px))   // (the spike's soft edge is pale yellow too)
+			return float4(col, 254.0 / 255.0);   // your own agent icon: kept, and the fill looks past it
+	}
+	return float4(col, 1.0 - z);
+}
+
+#define FILL_DIRS 40
+#define FILL_STEPS 80
+
+float3 median3(float3 a, float3 b, float3 c)
+{
+	return max(min(a, b), min(max(a, b), c));
+}
+
+// From uv, step along du until the mask has let go for two steps in a row: rgb = the map just past
+// there (the median of 3 samples 1-4 px further out along the line, so a stray pixel at the hole's
+// edge doesn't count), a = the distance in steps (-1 if the hole doesn't end within FILL_STEPS).
+// `steady` = how alike those samples are: 1 when the line runs on along one thing (floor, or along
+// an outline), less where it crosses an edge or a speck right there. `thin` = how much the map there
+// differs from ~2 px to either side of the line: high for an outline the line runs along, ~0 inside
+// a wide area (floor, a site, the game around the map).
+float4 hole_exit(float2 uv, float2 du, out float steady, out float thin)
+{
+	steady = 0.0;
+	thin = 0.0;
+	float prev = 0.0;
+	for (int s = 1; s <= FILL_STEPS; s++) {
+		float a = clean.SampleLevel(pt, uv + du * float(s), 0.0).a;
+		if (a > 0.998 && prev > 0.998) {
+			float3 c1 = clean.SampleLevel(lin, uv + du * float(s), 0.0).rgb;
+			if (tealness(c1) > 0.15) {   // a teammate's last soft-edge pixel: still the hole
+				prev = 0.0;
+				continue;
+			}
+			float3 c2 = clean.SampleLevel(lin, uv + du * (float(s) + 2.0), 0.0).rgb;
+			float3 c3 = clean.SampleLevel(lin, uv + du * (float(s) + 4.0), 0.0).rgb;
+			float3 m = median3(c1, c2, c3);
+			float3 e = max(abs(c1 - m), max(abs(c2 - m), abs(c3 - m)));
+			// A cone gray the Clean pass left (a cone's tip at the icon, where it isn't a clean
+			// wedge yet): carry in the map under it, not the cone.
+			if (s_cones > 0.0) {
+				float mm = max(m.r, max(m.g, m.b));
+				float cg = greyness(m) * max(1.0 - smoothstep(0.03, 0.045, abs(mm - 0.7098)), 1.0 - smoothstep(0.016, 0.026, abs(mm - 0.792)));
+				m = lerp(m, saturate(m - clamp(mm - FLOOR_GREY.r, 0.0, 0.247)), cg * s_cones);
+			}
+			steady = exp(-dot(e, e) * 60.0);
+			float2 dp = du * reg_size;
+			float2 side = float2(-dp.y, dp.x) / reg_size * 3.0;
+			float3 s1 = clean.SampleLevel(lin, uv + du * (float(s) + 2.0) + side, 0.0).rgb;
+			float3 s2 = clean.SampleLevel(lin, uv + du * (float(s) + 2.0) - side, 0.0).rgb;
+			thin = min(length(c2 - s1), length(c2 - s2));
+			return float4(m, float(s) - 1.0);
+		}
+		prev = a;
+	}
+	return float4(0.0, 0.0, 0.0, -1.0);
+}
+
+// Hide teammates, second half: each masked pixel (alpha < 1 in the cleaned region) is painted with
+// the map carried in from the hole's edge. Through the pixel run 40 straight lines (every 4.5
+// degrees); each meets the edge of the hole at both ends. Where both ends show the same color, the
+// line probably crosses one thing (floor, a wall, an outline, a site) and the pixel takes the blend
+// of the two ends. Lines whose ends stand out from the rest of the edge, and are thin there, count far more: a white
+// outline or a wall edge under the icon meets the hole's edge on both sides, and only the line
+// through those two points has matching white ends, so the outline carries on straight through,
+// at its own width, while every other line through the pixel says "floor". Lines with different
+// colors at their ends count (almost) nothing. Unmasked pixels are one fetch.
+float4 PSPaint(VertData v_in) : TARGET
+{
+	float4 me = clean.Sample(pt, v_in.uv);
+	if (me.a > 0.99)   // outside the hole (255), or your own agent icon inside it (254)
+		return float4(me.rgb, 1.0);
+	float3 ea[FILL_DIRS];
+	float3 eb[FILL_DIRS];
+	float ta[FILL_DIRS];
+	float tb[FILL_DIRS];
+	float st[FILL_DIRS];
+	float th[FILL_DIRS];
+	float3 msum = float3(0.0, 0.0, 0.0);
+	float mn = 0.0;
+	float3 near_c = FLOOR_GREY;
+	float near_t = 1e9;
+	for (int i = 0; i < FILL_DIRS; i++) {
+		float an = (float(i) + 0.5) * (3.14159265 / float(FILL_DIRS));
+		float2 du = float2(cos(an), sin(an)) * 0.75 * k / reg_size;
+		float sa;
+		float sb;
+		float ha;
+		float hb;
+		float4 a = hole_exit(v_in.uv, du, sa, ha);
+		float4 b = hole_exit(v_in.uv, -du, sb, hb);
+		st[i] = min(sa, sb);
+		th[i] = min(ha, hb);
+		ea[i] = a.rgb;
+		eb[i] = b.rgb;
+		ta[i] = a.a;
+		tb[i] = b.a;
+		if (a.a >= 0.0) {
+			msum += a.rgb;
+			mn += 1.0;
+			if (a.a < near_t) { near_t = a.a; near_c = a.rgb; }
+		}
+		if (b.a >= 0.0) {
+			msum += b.rgb;
+			mn += 1.0;
+			if (b.a < near_t) { near_t = b.a; near_c = b.rgb; }
+		}
+	}
+	float3 mean = msum / max(mn, 1.0);
+	float3 acc = float3(0.0, 0.0, 0.0);
+	float ws = 0.0;
+	for (int j = 0; j < FILL_DIRS; j++) {
+		if (ta[j] < 0.0 || tb[j] < 0.0)
+			continue;
+		float3 df = ea[j] - eb[j];
+		float match = exp(-dot(df, df) * 200.0);   // ~1 for the same color, ~0 past ~0.1 apart
+		// only a thin feature (an outline) earns the bonus: a wide dark area (the game around the
+		// map) met on two sides would otherwise paint a dark band across the floor
+		float sal = max(0.5 * (length(ea[j] - mean) + length(eb[j] - mean)) - 0.04, 0.0) * st[j] * smoothstep(0.06, 0.15, th[j]);
+		float len = ta[j] + tb[j] + 1.0;
+		float w = match * (0.03 + sal) * (0.03 + sal) / len;
+		acc += lerp(ea[j], eb[j], (ta[j] + 0.5) / len) * w;
+		ws += w;
+	}
+	float3 fill = ws > 1e-7 ? acc / ws : near_c;
+	// The hole's soft edge still holds the icon's faint outer edge: fill it fully (the fill there is
+	// the map just outside, so the edge stays seamless).
+	return float4(lerp(me.rgb, fill, saturate((1.0 - me.a) * 4.0) * s_mates), me.a);   // alpha kept for the debug view
+}
+
+// Hide teammates, last step: a 3x3 median (per channel) over the painted pixels, so neighbours
+// that took different lines don't leave a salt-and-pepper speckle that shimmers in motion.
+float4 PSSmooth(VertData v_in) : TARGET
+{
+	float4 me = clean.Sample(pt, v_in.uv);
+	if (me.a > 0.99)
+		return me;
+	float2 tx = 1.0 / reg_size;
+	float3 p0 = clean.Sample(pt, v_in.uv + float2(-tx.x, -tx.y)).rgb;
+	float3 p1 = clean.Sample(pt, v_in.uv + float2(0.0, -tx.y)).rgb;
+	float3 p2 = clean.Sample(pt, v_in.uv + float2(tx.x, -tx.y)).rgb;
+	float3 p3 = clean.Sample(pt, v_in.uv + float2(-tx.x, 0.0)).rgb;
+	float3 p4 = me.rgb;
+	float3 p5 = clean.Sample(pt, v_in.uv + float2(tx.x, 0.0)).rgb;
+	float3 p6 = clean.Sample(pt, v_in.uv + float2(-tx.x, tx.y)).rgb;
+	float3 p7 = clean.Sample(pt, v_in.uv + float2(0.0, tx.y)).rgb;
+	float3 p8 = clean.Sample(pt, v_in.uv + float2(tx.x, tx.y)).rgb;
+	float3 lo;
+	lo = min(p1, p2); p2 = max(p1, p2); p1 = lo;
+	lo = min(p4, p5); p5 = max(p4, p5); p4 = lo;
+	lo = min(p7, p8); p8 = max(p7, p8); p7 = lo;
+	lo = min(p0, p1); p1 = max(p0, p1); p0 = lo;
+	lo = min(p3, p4); p4 = max(p3, p4); p3 = lo;
+	lo = min(p6, p7); p7 = max(p6, p7); p6 = lo;
+	lo = min(p1, p2); p2 = max(p1, p2); p1 = lo;
+	lo = min(p4, p5); p5 = max(p4, p5); p4 = lo;
+	lo = min(p7, p8); p8 = max(p7, p8); p7 = lo;
+	lo = min(p0, p3); p3 = max(p0, p3); p0 = lo;
+	lo = min(p5, p8); p8 = max(p5, p8); p5 = lo;
+	lo = min(p4, p7); p7 = max(p4, p7); p4 = lo;
+	lo = min(p3, p6); p6 = max(p3, p6); p3 = lo;
+	lo = min(p1, p4); p4 = max(p1, p4); p1 = lo;
+	lo = min(p2, p5); p5 = max(p2, p5); p2 = lo;
+	lo = min(p4, p7); p7 = max(p4, p7); p4 = lo;
+	lo = min(p4, p2); p2 = max(p4, p2); p4 = lo;
+	lo = min(p6, p4); p4 = max(p6, p4); p6 = lo;
+	lo = min(p4, p2); p2 = max(p4, p2); p4 = lo;
+	return float4(p4, me.a);
+}
+
+// Against flicker: where the game's minimap hasn't changed since last frame, the cleaned map eases
+// toward this frame's (~60 ms), so a pixel that cone or teammate removal takes one frame and leaves
+// the next settles in between instead of blinking. Where the minimap changed under it (it turned, a
+// teammate or a cone moved), this frame's is taken as it is, so nothing trails behind motion.
+// Last frame is read at its own region position, as the region can move.
+float4 PSSteady(VertData v_in) : TARGET
+{
+	float4 cur = clean.Sample(pt, v_in.uv);
+	if (mask_valid < 0.5)
+		return cur;
+	float2 px = reg_origin + v_in.uv * reg_size;
+	float2 puv = (px - mask_origin) / mask_size;
+	if (puv.x < 0.0 || puv.y < 0.0 || puv.x > 1.0 || puv.y > 1.0)
+		return cur;
+	float3 raw = image.Sample(pt, v_in.uv).rgb;
+	float3 rawp = raw_prev.Sample(pt, puv).rgb;
+	float3 dr = abs(raw - rawp);
+	float moved = smoothstep(0.02, 0.05, max(dr.r, max(dr.g, dr.b)));   // past a few levels of video noise
+	float3 hist = hist_prev.Sample(pt, puv).rgb;
+	float a = 1.0 - exp(-clamp(dt, 0.0, 0.1) / 0.06);
+	return float4(lerp(lerp(hist, cur.rgb, a), cur.rgb, moved), cur.a);
+}
+
+// Half size: each output texel's center is the shared corner of a 2x2 block, so one bilinear tap
+// is the block's exact average.
+float4 PSHalf(VertData v_in) : TARGET
+{
+	return float4(blur_small.Sample(lin, v_in.uv).rgb, 1.0);
+}
+
+// 9-tap Gaussian along blur_dir (sigma blur_sig texels, at most ~2 so 4 texels each way suffice).
+float4 PSGauss(VertData v_in) : TARGET
+{
+	float3 acc = float3(0.0, 0.0, 0.0);
+	float ws = 0.0;
+	float q = -0.5 / (blur_sig * blur_sig);
+	for (int i = -4; i <= 4; i++) {
+		float w = exp(float(i * i) * q);
+		acc += blur_small.Sample(lin, v_in.uv + float(i) * blur_dir).rgb * w;
+		ws += w;
+	}
+	return float4(acc / ws, 1.0);
+}
+
+float4 PSCombined(VertData v_in) : TARGET
+{
+	float4 s = state_tex.Sample(pt, float2(0.5, 0.5));
+	bool on = s.r > 0.5;
+	float vis = s.b;
+	float fade = on ? 1.0 : smoothstep(0.0, 1.0, vis);
+	if (!debug && fade <= 0.0)
+		return float4(0.0, 0.0, 0.0, 0.0);
+
+	float2 px = box_origin + v_in.uv * box_size;
+	float2 p = px - centre;
+	float r = length(p);
+	float Rc = radius + 5.0 * k;
+	float3 c = rgb_pt(px);   // the frame itself
+
+	// 1. Map-preserving layers (cones, teammates), already applied by the Clean pass.
+	float4 cl = clean.Sample(pt, (px - reg_origin) / reg_size);
+	float3 col = cl.rgb;
+	float zdbg = 1.0 - cl.a;
+
+	// 2. Blend: fill with the surroundings, feathered ~16 px into the game.
+	if (s_blend > 0.0) {
+		float mask = 1.0 - smoothstep(-2.0 * k, 14.0 * k, r - Rc);
+		if (mask > 0.0) {
+			float3 fill = blend_fill(px, p, r, Rc);
+			float3 under = (blur_mode > 0.5 && s_blend < 0.999) ? blurred_under(px) : col;
+			col = lerp(col, lerp(under, fill, s_blend), mask);
+		}
+	}
+
+	// Layers 1-2 fade with the minimap.
+	float3 rgb = lerp(c, col, fade);
+
+	// 3. Your image on top, fading with the minimap too.
+	if (s_img > 0.0) {
+		float4 im = image_layer(p, r, Rc);
+		float w = s_img * fade;
+		rgb = rgb * (1.0 - im.a * w) + im.rgb * w;
+	}
+
+	if (debug) {
+		rgb = lerp(rgb, float3(1.0, 0.0, 1.0), 0.5 * zdbg);
+		debug_ring(p, rgb);
+	}
+	return float4(to_out(rgb), 1.0);
+}
+
+technique Detect
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSDetect(v_in);
+	}
+}
+
+technique Boundary
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSBoundary(v_in);
+	}
+}
+
+technique Down
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSDown(v_in);
+	}
+}
+
+technique Cand
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSCand(v_in);
+	}
+}
+
+technique Cells
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSCells(v_in);
+	}
+}
+
+technique Mask
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSMask(v_in);
+	}
+}
+
+technique Clean
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSClean(v_in);
+	}
+}
+
+technique Paint
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSPaint(v_in);
+	}
+}
+
+technique Steady
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSSteady(v_in);
+	}
+}
+
+technique Smooth
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSSmooth(v_in);
+	}
+}
+
+technique Half
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSHalf(v_in);
+	}
+}
+
+technique Gauss
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSGauss(v_in);
+	}
+}
+
+technique Fit
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSFit(v_in);
+	}
+}
+
+technique Combined
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSCombined(v_in);
+	}
+}

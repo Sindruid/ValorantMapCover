@@ -1,0 +1,6 @@
+Valorant Map Cover {version}
+
+The Valorant Map Cover plugin is free software under the GNU General Public License, version 2 or
+later (LICENSE.txt). Source code:
+    {source}
+The website and the update service are separate from the plugin.
