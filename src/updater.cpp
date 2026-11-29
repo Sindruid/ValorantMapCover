@@ -159,14 +159,47 @@ std::wstring obs_exe()
 	return n ? std::wstring(buf, n) : L"";
 }
 
-// Every other process running the same program as this OBS
+// Whether process `pid` has this plugin's DLL loaded. An OBS that doesn't (a portable OBS, one
+// without Map Cover) doesn't hold the file the update replaces, so it doesn't matter. When its
+// modules can't be read (it runs as administrator), it counts if it's the same obs64.exe as this one.
+bool uses_this_plugin(DWORD pid, const std::wstring &dll, const std::wstring &exe)
+{
+	HANDLE snap = INVALID_HANDLE_VALUE;
+	for (int i = 0; i < 5 && snap == INVALID_HANDLE_VALUE; i++) {
+		snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+		if (snap == INVALID_HANDLE_VALUE && GetLastError() != ERROR_BAD_LENGTH)
+			break;   // (ERROR_BAD_LENGTH: its modules were changing; try again)
+	}
+	if (snap != INVALID_HANDLE_VALUE) {
+		MODULEENTRY32W me{};
+		me.dwSize = sizeof me;
+		bool found = false;
+		for (BOOL ok = Module32FirstW(snap, &me); ok && !found; ok = Module32NextW(snap, &me))
+			found = full_lower(me.szExePath) == dll;
+		CloseHandle(snap);
+		return found;
+	}
+	HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+	if (!h)
+		return true;   // (can't tell: careful)
+	wchar_t buf[MAX_PATH * 2];
+	DWORD n = (DWORD)(sizeof buf / sizeof buf[0]);
+	bool same = QueryFullProcessImageNameW(h, 0, buf, &n) && full_lower(std::wstring(buf, n)) == exe;
+	CloseHandle(h);
+	return same;
+}
+
+// Another OBS that has Map Cover loaded (a second one, opened with --multi; one in the system tray)
 bool another_obs_open()
 {
 	std::wstring me = obs_exe();
 	size_t sl = me.find_last_of(L"\\/");
 	std::wstring name = sl == std::wstring::npos ? me : me.substr(sl + 1);
-	if (name.empty())
+	std::wstring dll = module_dll();
+	if (name.empty() || dll.empty())
 		return false;
+	dll = full_lower(dll);
+	me = full_lower(me);
 	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snap == INVALID_HANDLE_VALUE)
 		return false;
@@ -175,7 +208,8 @@ bool another_obs_open()
 	bool found = false;
 	DWORD self = GetCurrentProcessId();
 	for (BOOL ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe))
-		found = pe.th32ProcessID != self && _wcsicmp(pe.szExeFile, name.c_str()) == 0;
+		found = pe.th32ProcessID != self && _wcsicmp(pe.szExeFile, name.c_str()) == 0 &&
+			uses_this_plugin(pe.th32ProcessID, dll, me);
 	CloseHandle(snap);
 	return found;
 }
@@ -342,7 +376,8 @@ std::string blocked_reason()
 	if (vcam)
 		return "The virtual camera is on. Stop it first: updating closes OBS for a moment.";
 	if (another_obs_open())
-		return "Another OBS is open. Close it first: Map Cover can only update while OBS is closed.";
+		return "A second OBS with Map Cover is running, maybe hidden in the system tray (by the clock) or only in Task Manager. "
+		       "Close that one (right-click its tray icon, then Exit), then click Update again.";
 	return "";
 }
 

@@ -86,8 +86,18 @@
 			<div id="finding"></div>
 		</section>
 
+		<section id="addMore" class="card" hidden>
+			<div class="card-head">
+				<h2>Add Map Cover to another source</h2>
+				<button id="addMoreClose" type="button" class="ghost small">Close</button>
+			</div>
+			<p class="muted small add-more-text">Each source gets its own cover, with its own settings. Handy if you switch between, say, a Game Capture and a Display Capture.</p>
+			<div id="moreList" class="source-list"></div>
+		</section>
+
 		<footer class="foot">
 			<button id="reset" type="button" class="ghost small">Reset to defaults</button>
+			<button id="addMoreOpen" type="button" class="ghost small">Add to another source</button>
 			<span class="grow"></span>
 			<span id="version" class="muted small"></span>
 			<a class="muted small" href="https://sindruid.com/streamtools/valorant-map-cover" target="_blank" rel="noopener">Valorant Map Cover on sindruid.com ↗</a>
@@ -104,10 +114,10 @@
 			<circle cx="52" cy="62" r="5" fill="#3fd1c6"/><circle cx="76" cy="52" r="5" fill="#3fd1c6"/>
 			<path d="M60 10a50 50 0 0 1 50 50H60z" fill="#e24b1a" opacity=".85"/>
 		</svg>
-		<h2>Add Map Cover to your game capture</h2>
-		<p class="muted">Map Cover is a filter: it goes on the source that shows Valorant. Pick it below: it starts on the Slight blend preset, and you can change everything afterwards.</p>
+		<h2>Add Map Cover to the source that shows Valorant</h2>
+		<p class="muted">Map Cover is a filter. It works on any source that shows the whole game screen: a Game Capture, a Window Capture, a Display Capture, a capture card or a recording. Pick yours below. It starts on the Slight blend preset, and you can change everything afterwards.</p>
 		<div id="sourceList" class="source-list"></div>
-		<p class="muted small">Not listed? Add a Game Capture of Valorant in OBS first, then come back. This page notices.</p>
+		<p class="muted small">Not listed? Add a Game Capture of Valorant in OBS first (or a Display Capture of the screen Valorant runs on), then come back. This page notices.</p>
 	</div>
 </main>
 

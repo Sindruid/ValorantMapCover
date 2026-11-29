@@ -19,7 +19,7 @@ Install by hand
    (Make the plugins folder if it isn't there. Windows may ask for permission: click Continue.)
    You should end up with C:\ProgramData\obs-studio\plugins\mapcover\mapcover.dll.
 3. Open OBS. In the Tools menu, click "Valorant Map Cover: Settings". The page that opens adds the
-   filter to your game capture and has all its settings, with a live preview.
+   filter to the source that shows Valorant and has all its settings, with a live preview.
 
 To update, close OBS and replace the mapcover folder with the new one. (Installed this way, the
 settings page can't update it by itself: it tells you when there's a new version.)
@@ -30,8 +30,11 @@ Good to know
 ------------
 - The settings page saves as you go: there's no Save button.
 - OBS's Settings, Hotkeys has "Valorant Map Cover: on / off" for turning every cover on or off.
-- The filter is also under the game capture's Filters, as "Valorant Map Cover". Its properties
-  there have a button that opens the settings page.
+- It works on any source that shows the whole game screen at 16:9: a Game Capture (best), a
+  Window Capture (turn on Client Area), a Display Capture of the screen Valorant runs full screen
+  on, a capture card, or a recording in a Media Source.
+- The filter is also under that source's Filters, as "Valorant Map Cover". Its properties there
+  have a button that opens the settings page.
 
 
 License

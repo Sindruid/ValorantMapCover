@@ -327,7 +327,13 @@ details.adv .rows { padding: 8px 0 0 15px; }
 }
 .src.best { border-color: var(--accent-line); }
 .src-kind { font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); border: 1px solid var(--line2); padding: 0 5px; white-space: nowrap; }
-.src-name { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-list .src-kind { flex: none; width: 138px; text-align: center; overflow: hidden; text-overflow: ellipsis; }
+.src-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.src-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.src-hint { font-size: 12px; color: var(--muted); }
+.src-more { align-self: center; }
+.add-more-text { margin: 0 0 12px; }
+@media (max-width: 560px) { .src { flex-wrap: wrap; gap: 8px 12px; } .source-list .src-kind { width: auto; } .src-main { flex: 1 1 100%; } }
 .src-none { padding: 18px; border: 1px dashed var(--line2); color: var(--muted); text-align: center; }
 
 /* ---- toast ---- */

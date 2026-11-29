@@ -55,6 +55,15 @@ constexpr const char *NAME = "Valorant Map Cover";
 #endif
 
 constexpr int NB = 48; // boundary points (must match the effect)
+constexpr int ATLAS_SZ = 768;
+constexpr int FEAT_SZ = 128;
+constexpr int ATLAS_FEAT_SZ = 256;
+constexpr int OWN_CAND_SZ = 64;
+constexpr int OWN_CELLS_SZ = 16;
+constexpr int COARSE_N = 72;
+constexpr int GN_W = 48, GN_H = 16;
+constexpr int PYR_LVLS = 7; // levels 0..6 (1/1 down to 1/64)
+constexpr float ATLAS_SPAN = 2.60f;
 
 // Finding the minimap (sizes in px at 1080p). Valorant's "Minimap Size" scales the ring; where it
 // grows from is not assumed: the search covers ring radii 146-304 (about 0.7x-1.45x the default
@@ -70,24 +79,34 @@ constexpr double SEARCH_W = 664, SEARCH_H = 704; // frame area the search needs
 // clang-format off
 enum Param {
 	P_image, P_state_tex, P_bnd, P_bnd_prev, P_small, P_clean, P_blur_small, P_mask_prev, P_mask_tex,
-	P_cand_tex, P_cells_tex, P_mask_origin, P_mask_size, P_mask_valid, P_raw_prev, P_hist_prev,
+	P_cand_tex, P_cells_tex, P_hist_prev, P_overlay,
+	P_own_prev, P_own_tex, P_own_cand, P_own_cells,
+	P_feat_cur, P_atlas_feat, P_atlas_col, P_atlas_meta,
+	P_pose_prev, P_pose_tex, P_pose_coarse, P_gn_red, P_cone_tex,
+	P_pyr_map, P_pyr_map_up, P_pyr_bg_up,
 	P_reg_origin, P_reg_size, P_src_size, P_centre, P_radius, P_k, P_keep_own,
 	P_fit_mode, P_fit_r0, P_fit_t0,
 	P_dt, P_hold, P_bnd_alpha, P_box_origin, P_box_size, P_t,
 	P_s_blend, P_s_mates, P_s_cones, P_blur_mode, P_blur_px, P_blur_dir, P_blur_sig, P_detail, P_debug,
-	P_overlay, P_s_img, P_img_size, P_img_scale, P_img_round,
-	P_out_linear,
+	P_s_img, P_img_size, P_img_scale, P_img_round,
+	P_out_linear, P_mask_valid, P_mask_origin, P_mask_size,
+	P_gn_step, P_atlas_span, P_atlas_reset, P_pyr_texel,
 	P_COUNT
 };
 const char *PARAM_NAMES[P_COUNT] = {
 	"image", "state_tex", "bnd", "bnd_prev", "small", "clean", "blur_small", "mask_prev", "mask_tex",
-	"cand_tex", "cells_tex", "mask_origin", "mask_size", "mask_valid", "raw_prev", "hist_prev",
+	"cand_tex", "cells_tex", "hist_prev", "overlay",
+	"own_prev", "own_tex", "own_cand", "own_cells",
+	"feat_cur", "atlas_feat", "atlas_col", "atlas_meta",
+	"pose_prev", "pose_tex", "pose_coarse", "gn_red", "cone_tex",
+	"pyr_map", "pyr_map_up", "pyr_bg_up",
 	"reg_origin", "reg_size", "src_size", "centre", "radius", "k", "keep_own",
 	"fit_mode", "fit_r0", "fit_t0",
 	"dt", "hold", "bnd_alpha", "box_origin", "box_size", "t",
 	"s_blend", "s_mates", "s_cones", "blur_mode", "blur_px", "blur_dir", "blur_sig", "detail", "debug",
-	"overlay", "s_img", "img_size", "img_scale", "img_round",
-	"out_linear",
+	"s_img", "img_size", "img_scale", "img_round",
+	"out_linear", "mask_valid", "mask_origin", "mask_size",
+	"gn_step", "atlas_span", "atlas_reset", "pyr_texel",
 };
 // clang-format on
 
@@ -142,13 +161,20 @@ struct Cover {
 	// GPU objects (made in create, under the graphics context)
 	gs_effect_t *effect = nullptr;
 	gs_eparam_t *p[P_COUNT] = {};
-	gs_texrender_t *region = nullptr, *region_prev = nullptr, *small = nullptr, *clean = nullptr, *paint = nullptr,
-		       *smooth_tr = nullptr, *cand_tr = nullptr, *cells_tr = nullptr, *fit_tr = nullptr;
+	gs_texrender_t *region = nullptr, *small = nullptr, *clean = nullptr, *paint = nullptr, *smooth_tr = nullptr,
+		       *cand_tr = nullptr, *cells_tr = nullptr, *fit_tr = nullptr, *cone_tr = nullptr;
+	gs_texrender_t *own_cand = nullptr, *own_cells = nullptr, *feat_cur = nullptr, *atlas_feat = nullptr,
+		       *pose_coarse = nullptr, *gn_red = nullptr;
 	gs_texrender_t *btex[5] = {};
 	gs_texrender_t *state[2] = {}, *bnd[2] = {}, *mask[2] = {}, *steady[2] = {};
+	gs_texrender_t *own[2] = {}, *pose[2] = {}, *pose_tmp[2] = {}, *atlas_col[2] = {}, *atlas_meta[2] = {};
+	gs_texrender_t *pyr_m[PYR_LVLS] = {}, *pyr_b[PYR_LVLS] = {};
+	gs_texrender_t *pyr_mu[PYR_LVLS - 1] = {}, *pyr_bu[PYR_LVLS - 1] = {};
 	gs_stagesurf_t *stage[3] = {};
-	int cur = 0, bcur = 0, mcur = 0, scur = 0;
-	bool has_smooth = false, has_steady = false;
+	int cur = 0, bcur = 0, mcur = 0, scur = 0, ocur = 0, pcur = 0, acur = 0;
+	bool v2_init = false, atlas_reset = true;
+	double last_ccx = 0, last_ccy = 0, last_cR = 0;
+	uint32_t last_sw = 0, last_sh = 0;
 
 	// this frame
 	double ccx = 0, ccy = 0, cR = 0, ck = 1;
@@ -233,14 +259,20 @@ void make_gfx(Cover *d)
 		return gs_texrender_create(f, GS_ZS_NONE);
 	};
 	d->region = tr(GS_RGBA);
-	d->region_prev = tr(GS_RGBA); // last frame's region (Steady)
 	d->small = tr(GS_RGBA);
 	d->clean = tr(GS_RGBA);
 	d->paint = tr(GS_RGBA);
-	d->smooth_tr = tr(GS_RGBA);   // the painted patches, despeckled
+	d->smooth_tr = tr(GS_RGBA);
 	d->cand_tr = tr(GS_RGBA32F);  // icon center candidates (1/2 size)
 	d->cells_tr = tr(GS_RGBA32F); // best icon center per 8x8 block
 	d->fit_tr = tr(GS_RGBA32F);
+	d->cone_tr = tr(GS_RGBA);
+	d->own_cand = tr(GS_RGBA16F);
+	d->own_cells = tr(GS_RGBA16F);
+	d->feat_cur = tr(GS_RGBA16F);
+	d->atlas_feat = tr(GS_RGBA16F);
+	d->pose_coarse = tr(GS_RGBA32F);
+	d->gn_red = tr(GS_RGBA32F);
 	for (auto &b : d->btex) // 1/2, 1/4, 1/8 copies, then the two Gaussian passes
 		b = tr(GS_RGBA);
 	for (int i = 0; i < 2; i++) {
@@ -248,6 +280,19 @@ void make_gfx(Cover *d)
 		d->bnd[i] = tr(GS_RGBA32F);
 		d->mask[i] = tr(GS_RGBA);   // teammate mask held over time (ping-pong)
 		d->steady[i] = tr(GS_RGBA); // the cleaned region, steadied (ping-pong)
+		d->own[i] = tr(GS_RGBA32F);
+		d->pose[i] = tr(GS_RGBA32F);
+		d->pose_tmp[i] = tr(GS_RGBA32F);
+		d->atlas_col[i] = tr(GS_RGBA16F);
+		d->atlas_meta[i] = tr(GS_RGBA16F);
+	}
+	for (int l = 0; l < PYR_LVLS; l++) {
+		d->pyr_m[l] = tr(GS_RGBA16F);
+		d->pyr_b[l] = tr(GS_RGBA16F);
+		if (l < PYR_LVLS - 1) {
+			d->pyr_mu[l] = tr(GS_RGBA16F);
+			d->pyr_bu[l] = tr(GS_RGBA16F);
+		}
 	}
 	for (auto &s : d->stage)
 		s = gs_stagesurface_create(FIT_W, FIT_H, GS_RGBA32F);
@@ -256,8 +301,6 @@ void make_gfx(Cover *d)
 	if (d->effect) {
 		for (int i = 0; i < P_COUNT; i++)
 			d->p[i] = gs_effect_get_param_by_name(d->effect, PARAM_NAMES[i]);
-		d->has_smooth = gs_effect_get_technique(d->effect, "Smooth") != nullptr;
-		d->has_steady = gs_effect_get_technique(d->effect, "Steady") != nullptr;
 	}
 	obs_leave_graphics();
 	if (!d->effect)
@@ -271,8 +314,9 @@ void free_gfx(Cover *d)
 {
 	obs_enter_graphics();
 	gs_effect_destroy(d->effect);
-	gs_texrender_t *list[] = {d->region,    d->region_prev, d->small,    d->clean, d->paint,
-				  d->smooth_tr, d->cand_tr,     d->cells_tr, d->fit_tr};
+	gs_texrender_t *list[] = {d->region,   d->small,      d->clean,      d->paint,     d->smooth_tr,
+				  d->cand_tr,  d->cells_tr,   d->fit_tr,     d->cone_tr,   d->own_cand,
+				  d->own_cells, d->feat_cur,  d->atlas_feat, d->pose_coarse, d->gn_red};
 	for (auto t : list)
 		gs_texrender_destroy(t);
 	for (auto t : d->btex)
@@ -282,6 +326,19 @@ void free_gfx(Cover *d)
 		gs_texrender_destroy(d->bnd[i]);
 		gs_texrender_destroy(d->mask[i]);
 		gs_texrender_destroy(d->steady[i]);
+		gs_texrender_destroy(d->own[i]);
+		gs_texrender_destroy(d->pose[i]);
+		gs_texrender_destroy(d->pose_tmp[i]);
+		gs_texrender_destroy(d->atlas_col[i]);
+		gs_texrender_destroy(d->atlas_meta[i]);
+	}
+	for (int l = 0; l < PYR_LVLS; l++) {
+		gs_texrender_destroy(d->pyr_m[l]);
+		gs_texrender_destroy(d->pyr_b[l]);
+		if (l < PYR_LVLS - 1) {
+			gs_texrender_destroy(d->pyr_mu[l]);
+			gs_texrender_destroy(d->pyr_bu[l]);
+		}
 	}
 	for (auto s : d->stage)
 		gs_stagesurface_destroy(s);
@@ -461,6 +518,18 @@ void set_common(Cover *d)
 	gs_effect_set_bool(d->p[P_keep_own], d->keep_own);
 	gs_effect_set_float(d->p[P_s_mates], (float)d->s_mates);
 	gs_effect_set_float(d->p[P_s_cones], (float)d->s_cones);
+	gs_effect_set_float(d->p[P_atlas_span], ATLAS_SPAN);
+}
+
+void clear_tr(gs_texrender_t *tr, uint32_t w, uint32_t h)
+{
+	gs_texrender_reset(tr);
+	if (!gs_texrender_begin(tr, w, h))
+		return;
+	vec4 zero;
+	vec4_zero(&zero);
+	gs_clear(GS_CLEAR_COLOR, &zero, 0.0f, 0);
+	gs_texrender_end(tr);
 }
 
 // Render one technique into a texrender of w x h pixels.
@@ -496,9 +565,8 @@ void update_state(Cover *d, double dt)
 		d->cur = 1 - d->cur;
 }
 
-// The teammate mask, held over time: a pixel joins it at once but leaves only after it has been
-// missed for a while, so an icon doesn't blink through when its detection drops out for a frame or
-// two. Last frame's mask is read at its own region position, as the region can move.
+// The teammate mask, held over time with motion compensation via the rigid map pose and gated by
+// atlas map-proximity so cyan 3D background scenery outside the map is rejected.
 bool update_mask(Cover *d, double dt)
 {
 	gs_texrender_t *prev = d->mask[d->mcur];
@@ -507,6 +575,9 @@ bool update_mask(Cover *d, double dt)
 		    set_tex(d->p[P_small], d->small);
 		    set_tex(d->p[P_cells_tex], d->cells_tr);
 		    set_tex(d->p[P_state_tex], d->state[d->cur]);
+		    set_tex(d->p[P_own_tex], d->own[d->ocur]);
+		    set_tex(d->p[P_pose_tex], d->pose[d->pcur]);
+		    set_tex(d->p[P_atlas_meta], d->atlas_meta[d->acur]);
 		    set_tex(d->p[P_mask_prev], prev);
 		    set_vec2(d->p[P_mask_origin], d->mrx, d->mry);
 		    set_vec2(d->p[P_mask_size], d->mrw, d->mrh);
@@ -550,9 +621,11 @@ void adopt(Cover *d, const Hyp &h)
 	auto q = [](double v) {
 		return std::floor(v * 4 + 0.5) / 4;
 	};
-	d->radius = q(h.R);
-	d->cx = q(h.tx + h.R);
-	d->cy = q(h.ty + h.R);
+	double nR = q(h.R), ncx = q(h.tx + h.R), ncy = q(h.ty + h.R);
+	bool big = std::abs(ncx - d->cx) > 6.0 || std::abs(ncy - d->cy) > 6.0 || std::abs(nR - d->radius) > 3.0;
+	d->radius = nR;
+	d->cx = ncx;
+	d->cy = ncy;
 	d->save_geo = true;
 	d->has_cand = d->has_confirm = false;
 	d->order.clear();
@@ -560,6 +633,11 @@ void adopt(Cover *d, const Hyp &h)
 	d->adopted = d->frame;
 	d->rb_on = -1;
 	d->rb_fit = -1;
+	if (big) {
+		d->atlas_reset = true;
+		d->mask_ok = false;
+		d->steadied = false;
+	}
 	obs_log(LOG_INFO, "minimap found at center %.2f, %.2f radius %.2f (1080p px)", d->cx, d->cy, d->radius);
 }
 
@@ -756,7 +834,7 @@ gs_texture_t *clean_tex(Cover *d)
 {
 	if (d->steadied)
 		return gs_texrender_get_texture(d->steady[d->scur]);
-	return gs_texrender_get_texture(d->smoothed  ? d->smooth_tr
+	return gs_texrender_get_texture(d->smoothed   ? d->smooth_tr
 					: d->painted ? d->paint
 					: d->cleaned ? d->clean
 						     : d->region);
@@ -786,66 +864,229 @@ void prepare(Cover *d, double dt)
 	}
 	double rw = std::ceil((x1 - rx) / 8) * 8; // multiples of 8 so the 1/4 and 1/8 copies line up
 	double rh = std::ceil((y1 - ry) / 8) * 8;
-	// last frame's copy stays (Steady compares against it): the two copies swap roles
-	std::swap(d->region, d->region_prev);
+
 	bool had = d->have_region;
 	double prx = d->rx, pry = d->ry, prw = d->rw, prh = d->rh;
-	if (!copy_region(d, rx, ry, rw, rh)) {
-		std::swap(d->region, d->region_prev); // no new copy: back as they were
+	if (!copy_region(d, rx, ry, rw, rh))
 		return;
-	}
 	d->rx = rx, d->ry = ry, d->rw = rw, d->rh = rh;
 	d->have_region = true;
+
+	// Reset rigid map atlas only if source resolution or ring geometry changed significantly
+	// (sub-pixel auto_fit nudges are absorbed by the 3-DOF Gauss-Newton tracker).
+	if (d->sw != d->last_sw || d->sh != d->last_sh || std::abs(cx - d->last_ccx) > 6.0 * k ||
+	    std::abs(cy - d->last_ccy) > 6.0 * k || std::abs(R - d->last_cR) > 3.0 * k) {
+		d->atlas_reset = true;
+		d->mask_ok = false;
+		d->steadied = false;
+		d->last_sw = d->sw, d->last_sh = d->sh;
+		d->last_ccx = cx, d->last_ccy = cy, d->last_cR = R;
+	}
+
 	update_state(d, dt);
 	if (d->s_blend > 0)
 		update_boundary(d, dt);
-	// Order matters: where teal is is found in the 1/8 copy, icon centers at 1/2 size (best per 8x8
-	// block), then the icons are masked (held over time) at full size, cones and teammates are
-	// removed, and only then is the blurred shine-through made, from the cleaned map.
-	bool masked = false;
-	if (d->s_mates > 0) {
+
+	bool was_steadied = d->steadied;
+	d->cleaned = false;
+	d->painted = false;
+	d->smoothed = false;
+	d->steadied = false;
+
+	if (d->s_mates > 0 || d->s_cones > 0) {
+		if (!d->v2_init) {
+			clear_tr(d->own[d->ocur], 1, 1);
+			clear_tr(d->pose[d->pcur], 2, 1);
+			clear_tr(d->atlas_col[d->acur], ATLAS_SZ, ATLAS_SZ);
+			clear_tr(d->atlas_meta[d->acur], ATLAS_SZ, ATLAS_SZ);
+			d->v2_init = true;
+		}
+		float do_reset = d->atlas_reset ? 1.0f : 0.0f;
+
+		// 1. 1/8 summary + own player icon & heading finder (works centered or uncentered).
 		pass(d, d->small, rw / 8, rh / 8, "Down");
+		pass(d, d->own_cand, OWN_CAND_SZ, OWN_CAND_SZ, "OwnCand", [&] {
+			set_tex(d->p[P_state_tex], d->state[d->cur]);
+			set_tex(d->p[P_small], d->small);
+		});
+		pass(d, d->own_cells, OWN_CELLS_SZ, OWN_CELLS_SZ, "OwnCells",
+		     [&] { set_tex(d->p[P_own_cand], d->own_cand); });
+		if (pass(d, d->own[1 - d->ocur], 1, 1, "OwnPick", [&] {
+			    set_tex(d->p[P_state_tex], d->state[d->cur]);
+			    set_tex(d->p[P_own_cells], d->own_cells);
+			    set_tex(d->p[P_own_prev], d->own[d->ocur]);
+			    gs_effect_set_float(d->p[P_dt], (float)dt);
+		    }))
+			d->ocur = 1 - d->ocur;
+
+		// 2. Teammate icon center candidates (always run when cleaning so icons never bake into atlas).
 		pass(d, d->cand_tr, rw / 2, rh / 2, "Cand", [&] {
 			set_tex(d->p[P_small], d->small);
 			set_tex(d->p[P_state_tex], d->state[d->cur]);
+			set_tex(d->p[P_own_tex], d->own[d->ocur]);
 		});
 		pass(d, d->cells_tr, rw / 8, rh / 8, "Cells", [&] { set_tex(d->p[P_cand_tex], d->cand_tr); });
-		masked = update_mask(d, dt);
+
+		// 3. 100% GPU 3-DOF rigid map registration (360-deg coarse search + 4x damped Gauss-Newton).
+		pass(d, d->feat_cur, FEAT_SZ, FEAT_SZ, "Feat", [&] {
+			set_tex(d->p[P_state_tex], d->state[d->cur]);
+			set_tex(d->p[P_own_tex], d->own[d->ocur]);
+			set_tex(d->p[P_cells_tex], d->cells_tr);
+		});
+		pass(d, d->atlas_feat, ATLAS_FEAT_SZ, ATLAS_FEAT_SZ, "AtlasFeat",
+		     [&] { set_tex(d->p[P_atlas_meta], d->atlas_meta[d->acur]); });
+		pass(d, d->pose_coarse, COARSE_N, 1, "PoseCoarse", [&] {
+			set_tex(d->p[P_state_tex], d->state[d->cur]);
+			set_tex(d->p[P_feat_cur], d->feat_cur);
+			set_tex(d->p[P_atlas_feat], d->atlas_feat);
+			set_tex(d->p[P_pose_prev], d->pose[d->pcur]);
+			gs_effect_set_float(d->p[P_atlas_reset], do_reset);
+		});
+		pass(d, d->pose_tmp[0], 2, 1, "PosePick", [&] {
+			set_tex(d->p[P_state_tex], d->state[d->cur]);
+			set_tex(d->p[P_pose_prev], d->pose[d->pcur]);
+			set_tex(d->p[P_pose_coarse], d->pose_coarse);
+			gs_effect_set_float(d->p[P_atlas_reset], do_reset);
+			gs_effect_set_float(d->p[P_dt], (float)dt);
+		});
+		// Values > 1.5 encode (2.0 + damping) on the final iteration so GNSolve updates bad_t once per frame.
+		static const float gn_steps[4] = {0.90f, 0.75f, 0.60f, 2.50f};
+		gs_texrender_t *gn_in = d->pose_tmp[0];
+		for (int it = 0; it < 4; it++) {
+			gs_texrender_t *gn_out = (it == 3) ? d->pose[1 - d->pcur] : d->pose_tmp[(it + 1) & 1];
+			pass(d, d->gn_red, GN_W, GN_H, "GNReduce", [&] {
+				set_tex(d->p[P_feat_cur], d->feat_cur);
+				set_tex(d->p[P_atlas_feat], d->atlas_feat);
+				set_tex(d->p[P_pose_tex], gn_in);
+			});
+			pass(d, gn_out, 2, 1, "GNSolve", [&] {
+				set_tex(d->p[P_state_tex], d->state[d->cur]);
+				set_tex(d->p[P_gn_red], d->gn_red);
+				set_tex(d->p[P_pose_tex], gn_in);
+				gs_effect_set_float(d->p[P_atlas_reset], do_reset);
+				gs_effect_set_float(d->p[P_gn_step], gn_steps[it]);
+				gs_effect_set_float(d->p[P_dt], (float)dt);
+			});
+			gn_in = gn_out;
+		}
+		d->pcur = 1 - d->pcur;
+
+		// 4. Motion-compensated teammate mask & atlas-aware vision cone mask.
+		bool masked = update_mask(d, dt);
+		pass(d, d->cone_tr, rw, rh, "ConeMask", [&] {
+			set_tex(d->p[P_state_tex], d->state[d->cur]);
+			set_tex(d->p[P_own_tex], d->own[d->ocur]);
+			set_tex(d->p[P_pose_tex], d->pose[d->pcur]);
+			set_tex(d->p[P_atlas_meta], d->atlas_meta[d->acur]);
+		});
+
+		// 5. Update online Rigid Clean Map Atlas (canonical color + interior/outline/site meta).
+		bool ac_ok = pass(d, d->atlas_col[1 - d->acur], ATLAS_SZ, ATLAS_SZ, "AtlasColUpdate", [&] {
+			set_tex(d->p[P_state_tex], d->state[d->cur]);
+			set_tex(d->p[P_own_tex], d->own[d->ocur]);
+			set_tex(d->p[P_mask_tex], d->mask[d->mcur]);
+			set_tex(d->p[P_cone_tex], d->cone_tr);
+			set_tex(d->p[P_pose_tex], d->pose[d->pcur]);
+			set_tex(d->p[P_atlas_col], d->atlas_col[d->acur]);
+			gs_effect_set_float(d->p[P_atlas_reset], do_reset);
+			gs_effect_set_float(d->p[P_dt], (float)dt);
+		});
+		bool am_ok = pass(d, d->atlas_meta[1 - d->acur], ATLAS_SZ, ATLAS_SZ, "AtlasMetaUpdate", [&] {
+			set_tex(d->p[P_state_tex], d->state[d->cur]);
+			set_tex(d->p[P_own_tex], d->own[d->ocur]);
+			set_tex(d->p[P_mask_tex], d->mask[d->mcur]);
+			set_tex(d->p[P_cone_tex], d->cone_tr);
+			set_tex(d->p[P_pose_tex], d->pose[d->pcur]);
+			set_tex(d->p[P_atlas_meta], d->atlas_meta[d->acur]);
+			gs_effect_set_float(d->p[P_atlas_reset], do_reset);
+			gs_effect_set_float(d->p[P_dt], (float)dt);
+		});
+		if (ac_ok && am_ok) {
+			d->acur = 1 - d->acur;
+			d->atlas_reset = false;
+		}
+
+		// 6. Clean pass: removes teammate vision cones (preferring atlas) & writes teammate hole mask.
+		d->cleaned = pass(d, d->clean, rw, rh, "Clean", [&] {
+			set_tex(d->p[P_state_tex], d->state[d->cur]);
+			set_tex(d->p[P_small], d->small);
+			set_tex(d->p[P_own_tex], d->own[d->ocur]);
+			set_tex(d->p[P_mask_tex], d->mask[d->mcur]);
+			set_tex(d->p[P_cone_tex], d->cone_tr);
+			set_tex(d->p[P_pose_tex], d->pose[d->pcur]);
+			set_tex(d->p[P_atlas_col], d->atlas_col[d->acur]);
+			gs_effect_set_float(d->p[P_mask_valid], masked ? 1.0f : 0.0f);
+		});
+
+		// 7. Shadow-free background + clean map color pyramids, then Atlas-primary + Structural-Chord Paint.
+		if (d->cleaned && d->s_mates > 0) {
+			int pw[PYR_LVLS], ph[PYR_LVLS];
+			pw[0] = (int)rw, ph[0] = (int)rh;
+			for (int l = 1; l < PYR_LVLS; l++) {
+				pw[l] = std::max(1, (pw[l - 1] + 1) / 2);
+				ph[l] = std::max(1, (ph[l - 1] + 1) / 2);
+			}
+			pass(d, d->pyr_m[0], pw[0], ph[0], "PyrSeedMap", [&] { set_tex(d->p[P_clean], d->clean); });
+			pass(d, d->pyr_b[0], pw[0], ph[0], "PyrSeedBg", [&] { set_tex(d->p[P_clean], d->clean); });
+			for (int l = 1; l < PYR_LVLS; l++) {
+				double tx = 1.0 / pw[l - 1], ty = 1.0 / ph[l - 1];
+				pass(d, d->pyr_m[l], pw[l], ph[l], "PyrDown", [&] {
+					set_tex(d->p[P_pyr_map], d->pyr_m[l - 1]);
+					set_vec2(d->p[P_pyr_texel], tx, ty);
+				});
+				pass(d, d->pyr_b[l], pw[l], ph[l], "PyrDown", [&] {
+					set_tex(d->p[P_pyr_map], d->pyr_b[l - 1]);
+					set_vec2(d->p[P_pyr_texel], tx, ty);
+				});
+			}
+			for (int l = PYR_LVLS - 2; l >= 0; l--) {
+				gs_texrender_t *cm = (l == PYR_LVLS - 2) ? d->pyr_m[PYR_LVLS - 1] : d->pyr_mu[l + 1];
+				gs_texrender_t *cb = (l == PYR_LVLS - 2) ? d->pyr_b[PYR_LVLS - 1] : d->pyr_bu[l + 1];
+				pass(d, d->pyr_mu[l], pw[l], ph[l], "PyrUp", [&] {
+					set_tex(d->p[P_pyr_map], d->pyr_m[l]);
+					set_tex(d->p[P_pyr_map_up], cm);
+				});
+				pass(d, d->pyr_bu[l], pw[l], ph[l], "PyrUp", [&] {
+					set_tex(d->p[P_pyr_map], d->pyr_b[l]);
+					set_tex(d->p[P_pyr_map_up], cb);
+				});
+			}
+			d->painted = pass(d, d->paint, rw, rh, "Paint", [&] {
+				set_tex(d->p[P_clean], d->clean);
+				set_tex(d->p[P_pyr_map_up], d->pyr_mu[0]);
+				set_tex(d->p[P_pyr_bg_up], d->pyr_bu[0]);
+				set_tex(d->p[P_pose_tex], d->pose[d->pcur]);
+				set_tex(d->p[P_atlas_col], d->atlas_col[d->acur]);
+				set_tex(d->p[P_atlas_meta], d->atlas_meta[d->acur]);
+			});
+			if (d->painted) {
+				d->smoothed = pass(d, d->smooth_tr, rw, rh, "Smooth",
+						   [&] { set_tex(d->p[P_clean], d->paint); });
+			}
+		}
+
+		// 8. Motion-compensated Steady pass (suppresses edited-region flicker without smearing).
+		if (d->cleaned) {
+			gs_texture_t *cur = clean_tex(d);
+			bool ok_prev = was_steadied && had;
+			if (pass(d, d->steady[1 - d->scur], rw, rh, "Steady", [&] {
+				    gs_effect_set_texture(d->p[P_clean], cur);
+				    set_tex(d->p[P_hist_prev], d->steady[d->scur]);
+				    set_tex(d->p[P_pose_tex], d->pose[d->pcur]);
+				    set_tex(d->p[P_mask_tex], d->mask[d->mcur]);
+				    set_tex(d->p[P_cone_tex], d->cone_tr);
+				    set_vec2(d->p[P_mask_origin], prx, pry);
+				    set_vec2(d->p[P_mask_size], prw > 0 ? prw : 1, prh > 0 ? prh : 1);
+				    gs_effect_set_float(d->p[P_mask_valid], ok_prev ? 1.0f : 0.0f);
+				    gs_effect_set_float(d->p[P_dt], (float)dt);
+			    })) {
+				d->scur = 1 - d->scur;
+				d->steadied = true;
+			}
+		}
 	} else {
 		d->mask_ok = false;
-	}
-	d->cleaned = (d->s_mates > 0 || d->s_cones > 0) && pass(d, d->clean, rw, rh, "Clean", [&] {
-			     set_tex(d->p[P_state_tex], d->state[d->cur]);
-			     set_tex(d->p[P_mask_tex], d->mask[d->mcur]);
-			     gs_effect_set_float(d->p[P_mask_valid], masked ? 1.0f : 0.0f);
-		     });
-	// teammates' patches take the map around them
-	d->painted = d->cleaned && d->s_mates > 0 &&
-		     pass(d, d->paint, rw, rh, "Paint", [&] {
-			     set_tex(d->p[P_clean], d->clean);
-			     set_tex(d->p[P_cells_tex], d->cells_tr); // icon centers: the fill there is map
-		     });
-	// and lose the speckle where neighbouring pixels took different lines
-	d->smoothed = d->painted && d->has_smooth &&
-		      pass(d, d->smooth_tr, rw, rh, "Smooth", [&] { set_tex(d->p[P_clean], d->paint); });
-	// and settle where removal flickers on a still minimap
-	bool was = d->steadied;
-	d->steadied = false;
-	if (d->cleaned && d->has_steady) {
-		gs_texture_t *cur = clean_tex(d);
-		bool ok_prev = was && had;
-		if (pass(d, d->steady[1 - d->scur], rw, rh, "Steady", [&] {
-			    gs_effect_set_texture(d->p[P_clean], cur);
-			    set_tex(d->p[P_raw_prev], d->region_prev);
-			    set_tex(d->p[P_hist_prev], d->steady[d->scur]);
-			    set_vec2(d->p[P_mask_origin], prx, pry);
-			    set_vec2(d->p[P_mask_size], prw > 0 ? prw : 1, prh > 0 ? prh : 1);
-			    gs_effect_set_float(d->p[P_mask_valid], ok_prev ? 1.0f : 0.0f);
-			    gs_effect_set_float(d->p[P_dt], (float)dt);
-		    })) {
-			d->scur = 1 - d->scur;
-			d->steadied = true;
-		}
+		d->atlas_reset = true;
 	}
 
 	// The blur (sigma ~0.7x the slider) is made at the size where it spans 1-2 texels: the cleaned
@@ -907,6 +1148,8 @@ void set_combined(Cover *d, double bx0, double by0, double bx1, double by1, bool
 	set_tex(d->p[P_bnd], d->bnd[d->bcur]);
 	gs_effect_set_texture(d->p[P_clean], clean_tex(d));
 	gs_effect_set_texture(d->p[P_blur_small], d->blur_tex ? d->blur_tex : clean_tex(d));
+	set_tex(d->p[P_mask_tex], d->mask_ok ? d->mask[d->mcur] : d->region);
+	gs_effect_set_float(d->p[P_mask_valid], d->mask_ok ? 1.0f : 0.0f);
 	gs_effect_set_float(d->p[P_blur_mode], (float)d->blur_mode);
 	set_vec2(d->p[P_box_origin], bx0, by0);
 	set_vec2(d->p[P_box_size], bx1 - bx0, by1 - by0);
@@ -1005,15 +1248,15 @@ void read_snapshot(Cover *d)
 
 void cover_defaults(obs_data_t *s)
 {
-	obs_data_set_default_int(s, "blend", 100);
-	obs_data_set_default_int(s, "mates", 0);
-	obs_data_set_default_int(s, "cones", 0);
+	obs_data_set_default_int(s, "blend", 20);
+	obs_data_set_default_int(s, "mates", 100);
+	obs_data_set_default_int(s, "cones", 100);
 	obs_data_set_default_bool(s, "keep_own", true);
 	obs_data_set_default_int(s, "img", 0);
 	obs_data_set_default_string(s, "image", "");
 	obs_data_set_default_double(s, "img_scale", 1.0);
 	obs_data_set_default_bool(s, "img_round", true);
-	obs_data_set_default_double(s, "blur", 12);
+	obs_data_set_default_double(s, "blur", 2.0);
 	obs_data_set_default_double(s, "smooth", 0.15);
 	obs_data_set_default_double(s, "detail", 0.0);
 	obs_data_set_default_double(s, "hold", 1.5);

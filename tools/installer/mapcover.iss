@@ -89,8 +89,8 @@ UninstallAppFullTitle=Remove Valorant Map Cover
 WelcomeLabel1=Install Valorant Map Cover
 WelcomeLabel2=Valorant Map Cover is an OBS filter that hides Valorant's minimap on your stream: your teammates, their vision cones, or all of it. It finds the minimap by itself.%n%nIt needs OBS Studio 33 or newer.%n%nYour settings stay if you're updating.
 FinishedHeadingLabel=Valorant Map Cover is installed
-FinishedLabelNoIcons=Next, in OBS: Tools, then Valorant Map Cover: Settings. The page that opens adds it to your game capture.
-FinishedLabel=Next, in OBS: Tools, then Valorant Map Cover: Settings. The page that opens adds it to your game capture.
+FinishedLabelNoIcons=Next, in OBS: Tools, then Valorant Map Cover: Settings. The page that opens adds it to the source that shows Valorant.
+FinishedLabel=Next, in OBS: Tools, then Valorant Map Cover: Settings. The page that opens adds it to the source that shows Valorant.
 ClickFinish=
 ClickNext=
 ConfirmUninstall=Remove Valorant Map Cover from OBS?%n%nYour scenes keep its settings, in case you install it again.
@@ -224,6 +224,30 @@ begin
   end;
 end;
 
+{ Whether a running program has a file loaded: Windows won't let anyone write to a DLL while a
+  process has it loaded. False when it isn't there. }
+function FileLoaded(Path: String): Boolean;
+var
+  F: TFileStream;
+begin
+  Result := False;
+  if not FileExists(Path) then Exit;
+  try
+    F := TFileStream.Create(Path, fmOpenReadWrite or fmShareDenyNone);
+    F.Free;
+  except
+    Result := True;
+  end;
+end;
+
+{ Whether an OBS has this plugin loaded. Another OBS that doesn't (a portable one, with its own
+  plugins) holds none of these files, so the update doesn't have to wait for it. }
+function PluginInUse(): Boolean;
+begin
+  Result := FileLoaded(ExpandConstant('{app}\mapcover.dll')) or
+            FileLoaded(ExpandConstant('{app}\bin\64bit\mapcover.dll'));
+end;
+
 { Waits for OBS to be closed: OBS loads plugins only when it starts and holds their files while it
   runs. True once it's closed, False if the person clicked Cancel. }
 function WaitForObsClosed(): Boolean;
@@ -292,7 +316,8 @@ begin
   Result := '';
   if UpdateMode then
   begin
-    { OBS closes itself once it sees the ready file: wait for it (and for every other OBS) }
+    { OBS closes itself once it sees the ready file: wait for it, and for every other OBS that
+      has Map Cover loaded }
     for I := 1 to 480 do
     begin
       if FileExists(UpdCancel) then
@@ -301,7 +326,7 @@ begin
         Log('update: ' + Result);
         Exit;
       end;
-      if not PidRunning(UpdPid) and not ObsRunning() then
+      if not PidRunning(UpdPid) and not (ObsRunning() and PluginInUse()) then
       begin
         ObsClosed := True;
         Log('update: OBS is closed');

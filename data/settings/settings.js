@@ -445,12 +445,15 @@
 		const ring = `Ring ${fmt(c.settings.radius)} px at ${fmt(c.settings.cx)}, ${fmt(c.settings.cy)}`;
 		if (!c.enabled) return { dot: 'off', title: 'Cover is off', sub: 'Turn it on with the switch at the top' + (st.hotkey ? ' or the hotkey.' : '.') };
 		if (c.age > 2.5) return { dot: 'off', title: 'Not drawing', sub: `“${c.parent}” isn’t shown anywhere in OBS right now. Show it in a scene (or the preview) and the cover starts.` };
-		if (c.searching) return { dot: 'search', title: 'Looking for the minimap…', sub: 'It isn’t where it was. Trying other Minimap Sizes and places.' };
+		const kind = kindOf(c.parent_uuid);
+		const tip = kind === 'monitor_capture' ? ' On a Display Capture, Valorant has to run full screen on that display.'
+			: kind === 'window_capture' ? ' On a Window Capture, pick Valorant’s window in its properties.' : '';
+		if (c.searching) return { dot: 'search', title: 'Looking for the minimap…', sub: 'It isn’t where it was. Trying other Minimap Sizes and places.' + tip };
 		if (c.seen === 1) {
 			const fit = c.fit >= 0 ? ` · fits ${Math.round(c.fit * 100)}%` : '';
 			return { dot: 'ok', title: c.active ? 'Minimap found, covered on stream' : 'Minimap found', sub: (c.active ? '' : 'This source isn’t in the program scene right now. ') + ring + fit };
 		}
-		if (c.seen === 0) return { dot: 'warn', title: 'Minimap not on screen', sub: 'Normal in menus, the shop and between rounds. The cover comes back by itself.' };
+		if (c.seen === 0) return { dot: 'warn', title: 'Minimap not on screen', sub: 'Normal in menus, the shop and between rounds. The cover comes back by itself.' + tip };
 		return { dot: 'off', title: 'Starting…', sub: ring };
 	}
 
@@ -470,7 +473,7 @@
 			$('power').hidden = true;
 			$('pickWrap').hidden = true;
 			$('empty').hidden = false;
-			renderSources();
+			renderSources($('sourceList'));
 			return;
 		}
 		$('empty').hidden = true;
@@ -510,38 +513,79 @@
 		const ratio = c.width && c.height ? c.width / c.height : 16 / 9;
 		const aw = $('aspectWarn');
 		aw.hidden = Math.abs(ratio - 16 / 9) < 0.02;
-		if (!aw.hidden) aw.textContent = `“${c.parent}” is ${c.width}×${c.height}. Map Cover expects the whole game at 16:9 (any size). Crop or resize in Valorant, not on the source.`;
+		if (!aw.hidden) {
+			const size = `“${c.parent}” is ${c.width}×${c.height}, not 16:9. Map Cover needs the whole game screen at 16:9 (any size). `;
+			const kind = kindOf(c.parent_uuid);
+			aw.textContent = size + (kind === 'window_capture' ? 'Turn on Client Area in this Window Capture’s properties, so the title bar and borders aren’t in the picture.'
+				: kind === 'monitor_capture' ? 'On a display that isn’t 16:9, Map Cover may not find the minimap.'
+				: 'Crop or resize in Valorant, not on the source.');
+		}
 		const fmt = (v) => (+v).toFixed(2).replace(/\.?0+$/, '');
 		$('ringRead').innerHTML = `<span>Center <b>${fmt(c.settings.cx)}, ${fmt(c.settings.cy)}</b></span><span>Radius <b>${fmt(c.settings.radius)} px</b></span>` +
 			(c.seen === 1 && c.fit >= 0 ? `<span>Fit <b>${Math.round(c.fit * 100)}%</b></span>` : '') + '<span class="muted">(at 1080p)</span>';
+		if (!$('addMore').hidden) renderSources($('moreList'), closeMore);
 		syncAll();
 		noPicture();
 	}
 
-	function renderSources() {
-		const box = $('sourceList');
-		const list = (st.sources || []).filter((s) => !s.has);
-		const sig = list.map((s) => s.uuid).join('|');
+	function closeMore() { $('addMore').hidden = true; }
+	$('addMoreOpen').addEventListener('click', () => {
+		$('addMore').hidden = false;
+		renderSources($('moreList'), closeMore);
+		$('addMore').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+	});
+	$('addMoreClose').addEventListener('click', closeMore);
+
+	// The sources Map Cover can go on, best first. It needs the whole game screen at 16:9, so captures
+	// come first; sources that can't show the game (images, text, browser...) wait behind a button.
+	const SOURCE_RANK = { game_capture: 0, window_capture: 1, monitor_capture: 2, ffmpeg_source: 4, vlc_source: 4 };
+	const NOT_GAME = new Set(['image_source', 'color_source', 'text_gdiplus', 'text_ft2_source', 'browser_source', 'slideshow']);
+	const rankOf = (s) => NOT_GAME.has(s.id) ? 5 : SOURCE_RANK[s.id] ?? 3;
+	const SOURCE_HINT = {
+		game_capture: 'Best: it captures only Valorant.',
+		window_capture: 'Turn on Client Area in its properties, so the title bar isn’t in the picture.',
+		monitor_capture: 'Works when Valorant runs full screen on this display.',
+		dshow_input: 'For a capture card that shows the whole game screen. Not for a webcam.',
+		ffmpeg_source: 'A recording: handy for trying the settings.',
+		vlc_source: 'A recording: handy for trying the settings.',
+	};
+	const kindOf = (uuid) => (st.sources || []).find((s) => s.uuid === uuid)?.id || '';
+	let showAll = false;
+
+	function renderSources(box, after) {
+		const list = (st.sources || []).filter((s) => !s.has).sort((a, b) => rankOf(a) - rankOf(b));
+		const main = list.filter((s) => rankOf(s) < 5);
+		const rest = list.filter((s) => rankOf(s) >= 5);
+		const shown = showAll || !main.length ? list : main;
+		const sig = shown.map((s) => s.uuid + s.name).join('|') + '/' + rest.length;
 		if (box.dataset.sig === sig) return;
 		box.dataset.sig = sig;
 		if (!list.length) {
-			box.replaceChildren(el('div', { class: 'src-none', text: 'No video sources in this scene collection yet.' }));
+			box.replaceChildren(el('div', { class: 'src-none', text: st.covers.length ? 'Every video source already has Map Cover.' : 'No video sources in this scene collection yet.' }));
 			return;
 		}
-		const best = list.find((s) => s.id === 'game_capture');
-		box.replaceChildren(...list.map((s) => el('div', { class: 'src' + (s === best ? ' best' : '') },
+		const best = list.find((s) => rankOf(s) <= 2);
+		const rows = shown.map((s) => el('div', { class: 'src' + (s === best ? ' best' : '') },
 			el('span', { class: 'src-kind', text: s.kind }),
-			el('span', { class: 'src-name', text: s.name }),
-			el('button', { type: 'button', class: s === best ? 'primary' : '', text: 'Add Map Cover', onclick: (e) => add(s, e.currentTarget) }))));
+			el('span', { class: 'src-main' },
+				el('span', { class: 'src-name', text: s.name }),
+				SOURCE_HINT[s.id] && el('span', { class: 'src-hint', text: SOURCE_HINT[s.id] })),
+			el('button', { type: 'button', class: s === best ? 'primary' : '', text: 'Add Map Cover', onclick: (e) => add(s, e.currentTarget, after) })));
+		if (rest.length && main.length) {
+			rows.push(el('button', { type: 'button', class: 'ghost small src-more', text: showAll ? 'Show fewer' : `Show ${rest.length} more (images, text, browser…)`,
+				onclick: () => { showAll = !showAll; renderSources(box, after); } }));
+		}
+		box.replaceChildren(...rows);
 	}
 
-	async function add(src, btn) {
+	async function add(src, btn, after) {
 		btn.disabled = true;
 		btn.textContent = 'Adding…';
 		try {
 			const preset = PRESETS.find((p) => p.id === 'slight');
 			const r = await post('action', { act: 'add', source: src.uuid, settings: preset.s });
 			if (r.f) sel = r.f;
+			if (after) after();
 			toast(`Map Cover is on “${src.name}”, set to Slight blend. Try the presets.`);
 			await refresh();
 		} catch (e) {

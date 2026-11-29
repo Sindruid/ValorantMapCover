@@ -8,7 +8,7 @@ Valorant Map Cover is an OBS Studio plugin (Windows only) that hides Valorant's 
 
 It adds:
 
-- **Valorant Map Cover** (`sindruid_minimap_cover`): a video filter for the game capture.
+- **Valorant Map Cover** (`sindruid_minimap_cover`): a video filter for the source that shows Valorant. It works on any source that shows the whole game screen at 16:9: a Game Capture, a Window Capture (with Client Area on), a Display Capture of the screen Valorant runs full screen on, a capture card or a recording. The settings page lists these first, with a tip for each.
 - **Tools → Valorant Map Cover: Settings**: a page in your browser with every setting, presets, a live before/after preview and the Update card. The filter's own properties have a button that opens it too.
 - A hotkey, **Valorant Map Cover: on / off**, that turns every cover on or off.
 

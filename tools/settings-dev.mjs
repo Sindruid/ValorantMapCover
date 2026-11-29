@@ -2,7 +2,8 @@
 // page can be worked on (and screenshotted) on its own.
 //   node tools/settings-dev.mjs [port] [snapshot.rgba]
 // Open http://127.0.0.1:<port>/settings/?k=<scenario>. The key picks what the fake OBS says:
-//   found (default), search, gone (minimap not on screen), off, hidden, many, empty, update
+//   found (default), search, gone (minimap not on screen), off, hidden, many, empty, update,
+//   display (on a 16:10 Display Capture), window (on a Window Capture with its title bar)
 // snapshot.rgba: 512x256 RGBA (the game, then the covered map) for the preview; grey without one.
 import { createServer } from 'node:http';
 import { readFileSync, existsSync } from 'node:fs';
@@ -31,7 +32,9 @@ function covers(sc) {
 			uuid, name, parent, parent_uuid: 'p-' + uuid, enabled: true, showing: true, active: true, age: 0.02,
 			seen: 1, absent: 0, fit: 0.96, searching: false, width: 1920, height: 1080, img_ok: true, img_w: 0, img_h: 0, settings: { ...base }, ...extra,
 		});
-		let list = [one('a1', 'Valorant Map Cover', 'Valorant')];
+		let list = [one('a1', 'Valorant Map Cover', 'Valorant', { parent_uuid: 's1' })];
+		if (sc === 'display') list[0] = { ...list[0], parent: 'Display', parent_uuid: 's2', width: 1920, height: 1200, seen: 0, absent: 4 };
+		if (sc === 'window') list[0] = { ...list[0], parent: 'Valorant (window)', parent_uuid: 's4', width: 1920, height: 1111, searching: true, seen: 0 };
 		if (sc === 'search') list[0] = { ...list[0], seen: 0, absent: 3.2, searching: true };
 		if (sc === 'gone') list[0] = { ...list[0], seen: 0, absent: 0.6 };
 		if (sc === 'off') list[0] = { ...list[0], enabled: false };
@@ -45,7 +48,11 @@ function covers(sc) {
 const sources = [
 	{ name: 'Valorant', uuid: 's1', kind: 'Game Capture', id: 'game_capture', has: false },
 	{ name: 'Display', uuid: 's2', kind: 'Display Capture', id: 'monitor_capture', has: false },
+	{ name: 'Valorant (window)', uuid: 's4', kind: 'Window Capture', id: 'window_capture', has: false },
 	{ name: 'Webcam', uuid: 's3', kind: 'Video Capture Device', id: 'dshow_input', has: false },
+	{ name: 'Last match', uuid: 's5', kind: 'Media Source', id: 'ffmpeg_source', has: false },
+	{ name: 'Logo', uuid: 's6', kind: 'Image', id: 'image_source', has: false },
+	{ name: 'Alerts', uuid: 's7', kind: 'Browser', id: 'browser_source', has: false },
 ];
 
 const images = new Map();   // filter uuid -> { bytes, type } (POST image)
@@ -62,7 +69,7 @@ createServer(async (req, res) => {
 	const json = (o, s = 200) => { res.writeHead(s, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
 	if (u.pathname === '/settings/api/state') {
 		const list = covers(sc);
-		return json({ version: '0.1.0', hotkey: sc === 'off' ? '' : 'Ctrl + Shift + M', collection: 'Dev', covers: list, sources: sources.map((s) => ({ ...s, has: list.length > 0 && s.id === 'game_capture' })) });
+		return json({ version: '0.1.0', hotkey: sc === 'off' ? '' : 'Ctrl + Shift + M', collection: 'Dev', covers: list, sources: sources.map((s) => ({ ...s, has: list.some((c) => c.parent_uuid === s.uuid) })) });
 	}
 	if (u.pathname === '/settings/api/snapshot') {
 		const c = covers(sc).find((x) => x.uuid === u.searchParams.get('f'));
