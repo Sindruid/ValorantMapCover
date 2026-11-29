@@ -42,9 +42,9 @@
 
 	const PRESETS = [
 		{ id: 'mates', name: 'Teammates hidden', desc: 'The map stays readable. Teammates and their vision cones are gone.',
-			s: { mates: 100, cones: 100, keep_own: true, blend: 0, img: 0 } },
-		{ id: 'slight', name: 'Slight blend', badge: 'Popular', desc: 'Teammates hidden, and the map softly blends into the game.',
-			s: { mates: 100, cones: 100, keep_own: true, blend: 20, blur: 2, img: 0 } },
+			s: { mates: 100, cones: 100, keep_own: false, blend: 0, img: 0 } },
+		{ id: 'slight', name: 'Slight blend', badge: 'Recommended', desc: 'Teammates hidden, and the map softly blends into the game.',
+			s: { mates: 100, cones: 100, keep_own: false, blend: 20, blur: 2, img: 0 } },
 		{ id: 'whole', name: 'Whole map hidden', desc: 'The minimap fills with the game around it. Nothing left to read.',
 			s: { blend: 100, mates: 0, cones: 0, img: 0 } },
 		{ id: 'img', name: 'Your image', desc: 'Your own picture or GIF sits exactly over the minimap.', needsImage: true,
@@ -56,10 +56,10 @@
 
 	const pct = (v) => Math.round(v * 100) + '%';
 	const LAYERS = [
-		{ key: 'cones', name: 'Hide vision cones', desc: 'Teammates’ light grey “looking” wedges go back to the floor grey. The map stays readable.', subs: [
+		{ key: 'cones', onOff: true, name: 'Hide vision cones', desc: 'Teammates’ light grey “looking” wedges go back to the floor grey. The map stays readable.', subs: [
 			{ type: 'toggle', key: 'keep_own', label: 'Keep my own cone', hint: 'Hide only your teammates’ cones' },
 		] },
-		{ key: 'mates', name: 'Hide teammates', desc: 'Teammate icons are painted over with the map around them, walls carried straight through.' },
+		{ key: 'mates', onOff: true, name: 'Hide teammates', desc: 'Teammate icons are painted over with the map around them, walls carried straight through.' },
 		{ key: 'blend', name: 'Blend into the game', desc: 'The minimap fills with the colours of the game around it. At 100% the map is gone; below that the cleaned map shows through, softly.', subs: [
 			{ type: 'range', key: 'blur', label: 'Blur what shows through', hint: 'Below 100% only', min: 0, max: 16, step: 1, fmt: (v) => (v == 0 ? 'Sharp' : v + ' px') },
 			{ type: 'range', key: 'smooth', label: 'Smoothing', hint: 'Higher is calmer while you move', min: 0, max: 1, step: 0.01, fmt: (v) => (v == 0 ? 'Off' : (+v).toFixed(2) + ' s') },
@@ -179,8 +179,8 @@
 				el('div', { class: 'layer-name', text: L.name }),
 				el('div', { class: 'layer-desc', text: L.desc })),
 			picker,
-			el('div', { class: 'strength' }, strength, out),
-			el('div', { class: 'ticks', style: 'margin-left:52px;margin-right:64px', 'aria-hidden': 'true' }, Array.from({ length: 10 }, () => el('i'))),
+			L.onOff ? null : el('div', { class: 'strength' }, strength, out),
+			L.onOff ? null : el('div', { class: 'ticks', style: 'margin-left:52px;margin-right:64px', 'aria-hidden': 'true' }, Array.from({ length: 10 }, () => el('i'))),
 			subBox);
 		const remember = (v) => { if (v > 0) store.set(`last.${L.key}`, v); };
 		sw.addEventListener('change', () => {
@@ -189,7 +189,7 @@
 				chooseImage();
 				return;
 			}
-			const v = sw.checked ? store.get(`last.${L.key}`, 100) : 0;
+			const v = sw.checked ? (L.onOff ? 100 : store.get(`last.${L.key}`, 100)) : 0;
 			change({ [L.key]: v });
 		});
 		if (L.image) dropTarget(block);
@@ -448,7 +448,7 @@
 		const kind = kindOf(c.parent_uuid);
 		const tip = kind === 'monitor_capture' ? ' On a Display Capture, Valorant has to run full screen on that display.'
 			: kind === 'window_capture' ? ' On a Window Capture, pick Valorant’s window in its properties.' : '';
-		if (c.searching) return { dot: 'search', title: 'Looking for the minimap…', sub: 'It isn’t where it was. Trying other Minimap Sizes and places.' + tip };
+		if (c.searching) return { dot: 'search', title: 'Ready, waiting for the minimap', sub: 'The cover locks on as soon as the minimap is on screen, at any Minimap Size or place.' + tip };
 		if (c.seen === 1) {
 			const fit = c.fit >= 0 ? ` · fits ${Math.round(c.fit * 100)}%` : '';
 			return { dot: 'ok', title: c.active ? 'Minimap found, covered on stream' : 'Minimap found', sub: (c.active ? '' : 'This source isn’t in the program scene right now. ') + ring + fit };

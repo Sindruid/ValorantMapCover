@@ -22,7 +22,7 @@ if (!snap || snap.length !== SNAP * 2 * SNAP * 4) {
 }
 
 const base = {
-	blend: 20, mates: 100, cones: 100, img: 0, keep_own: true, auto: true, debug: false, img_round: true,
+	blend: 20, mates: 100, cones: 100, img: 0, keep_own: false, auto: true, debug: false, img_round: true,
 	blur: 2, smooth: 0.15, detail: 0, img_scale: 1, hold: 1.5, cx: 227.5, cy: 251, radius: 210.5, image: '',
 };
 const sessions = new Map();   // scenario -> its covers' settings (changes stick while it runs)

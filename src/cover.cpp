@@ -139,7 +139,7 @@ struct Cover {
 
 	// settings (UI thread writes, render thread reads; plain values, as OBS's own filters do)
 	double s_blend = 1, s_mates = 0, s_cones = 0, s_img = 0;
-	bool keep_own = true;
+	bool keep_own = false;
 	double blur = 12, smooth = 0.15, detail = 0, hold = 1.5;
 	double img_scale = 1;
 	bool img_round = true;
@@ -1251,7 +1251,7 @@ void cover_defaults(obs_data_t *s)
 	obs_data_set_default_int(s, "blend", 20);
 	obs_data_set_default_int(s, "mates", 100);
 	obs_data_set_default_int(s, "cones", 100);
-	obs_data_set_default_bool(s, "keep_own", true);
+	obs_data_set_default_bool(s, "keep_own", false);
 	obs_data_set_default_int(s, "img", 0);
 	obs_data_set_default_string(s, "image", "");
 	obs_data_set_default_double(s, "img_scale", 1.0);
