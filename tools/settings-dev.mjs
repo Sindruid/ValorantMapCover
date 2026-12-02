@@ -22,7 +22,7 @@ if (!snap || snap.length !== SNAP * 2 * SNAP * 4) {
 }
 
 const base = {
-	blend: 20, mates: 100, cones: 100, img: 0, keep_own: false, auto: true, debug: false, img_round: true,
+	blend: 20, mates: 100, img: 0, auto: true, debug: false, img_round: true, show_self: true,
 	blur: 2, smooth: 0.15, detail: 0, img_scale: 1, hold: 1.5, cx: 227.5, cy: 251, radius: 210.5, image: '',
 };
 const sessions = new Map();   // scenario -> its covers' settings (changes stick while it runs)
@@ -30,13 +30,16 @@ function covers(sc) {
 	if (!sessions.has(sc)) {
 		const one = (uuid, name, parent, extra = {}) => ({
 			uuid, name, parent, parent_uuid: 'p-' + uuid, enabled: true, showing: true, active: true, age: 0.02,
-			seen: 1, absent: 0, fit: 0.96, searching: false, width: 1920, height: 1080, img_ok: true, img_w: 0, img_h: 0, settings: { ...base }, ...extra,
+			seen: 1, absent: 0, fit: 0.96, searching: false, map: 'Sunset', map_by_log: true, track: 1, match: 0.71, width: 1920, height: 1080, img_ok: true, img_w: 0, img_h: 0, settings: { ...base }, ...extra,
 		});
 		let list = [one('a1', 'Valorant Map Cover', 'Valorant', { parent_uuid: 's1' })];
 		if (sc === 'display') list[0] = { ...list[0], parent: 'Display', parent_uuid: 's2', width: 1920, height: 1200, seen: 0, absent: 4 };
 		if (sc === 'window') list[0] = { ...list[0], parent: 'Valorant (window)', parent_uuid: 's4', width: 1920, height: 1111, searching: true, seen: 0 };
 		if (sc === 'search') list[0] = { ...list[0], seen: 0, absent: 3.2, searching: true };
 		if (sc === 'gone') list[0] = { ...list[0], seen: 0, absent: 0.6 };
+		if (sc === 'placing') list[0] = { ...list[0], track: 0, match: 0.2 };
+		if (sc === 'looked') list[0] = { ...list[0], map: 'Ascent', map_by_log: false };
+		if (sc === 'nomap') list[0] = { ...list[0], map: '', track: -1, match: -1 };
 		if (sc === 'off') list[0] = { ...list[0], enabled: false };
 		if (sc === 'hidden') list[0] = { ...list[0], showing: false, active: false, age: 40 };
 		if (sc === 'many') list.push(one('b2', 'Valorant Map Cover', 'Valorant (1440p)', { active: false, width: 2560, height: 1440 }));
@@ -69,7 +72,7 @@ createServer(async (req, res) => {
 	const json = (o, s = 200) => { res.writeHead(s, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
 	if (u.pathname === '/settings/api/state') {
 		const list = covers(sc);
-		return json({ version: '0.1.0', hotkey: sc === 'off' ? '' : 'Ctrl + Shift + M', collection: 'Dev', covers: list, sources: sources.map((s) => ({ ...s, has: list.some((c) => c.parent_uuid === s.uuid) })) });
+		return json({ version: '0.1.0', hotkey: sc === 'off' ? '' : 'Ctrl + Shift + M', collection: 'Dev', maps: { log: sc !== 'nomap', map: 'Sunset', known: 13, ready: 13, error: '' }, covers: list, sources: sources.map((s) => ({ ...s, has: list.some((c) => c.parent_uuid === s.uuid) })) });
 	}
 	if (u.pathname === '/settings/api/snapshot') {
 		const c = covers(sc).find((x) => x.uuid === u.searchParams.get('f'));
@@ -109,7 +112,7 @@ createServer(async (req, res) => {
 		const list = covers(sc);
 		if (b.act === 'enable') { const c = list.find((x) => x.uuid === b.f); if (c) c.enabled = !!b.on; return json({ ok: true }); }
 		if (b.act === 'image_clear') { const c = list.find((x) => x.uuid === b.f); if (c) { c.settings.image = ''; c.settings.img = 0; images.delete(c.uuid); } return json({ ok: true }); }
-		if (b.act === 'reset') { const c = list.find((x) => x.uuid === b.f); if (c) c.settings = { ...base, blend: 100, mates: 0, cones: 0, blur: 12 }; return json({ ok: true }); }
+		if (b.act === 'reset') { const c = list.find((x) => x.uuid === b.f); if (c) c.settings = { ...base, blend: 100, mates: 0, blur: 12 }; return json({ ok: true }); }
 		if (b.act === 'add') {
 			const s = sources.find((x) => x.uuid === b.source);
 			list.push({ uuid: 'n' + Date.now(), name: 'Valorant Map Cover', parent: s.name, parent_uuid: s.uuid, enabled: true, showing: true, active: true, age: 0.02,

@@ -4,7 +4,7 @@
 >
 > This repository is only the plugin's source code. It has no downloads.
 
-Valorant Map Cover is an OBS Studio plugin (Windows only) that hides Valorant's minimap on stream. It can hide your teammates, their vision cones, or the whole minimap, so viewers can't use your stream to see where your team is. It finds the minimap by itself and follows it when you change its size in Valorant's settings.
+Valorant Map Cover is an OBS Studio plugin (Windows only) that hides Valorant's minimap on stream. It can show a clean map (no teammates, no vision cones; you stay) or cover the whole minimap, so viewers can't use your stream to see where your team is. It finds the minimap by itself and follows it when you change its size in Valorant's settings.
 
 It adds:
 
@@ -18,27 +18,37 @@ Needs OBS Studio 33 or newer on Windows 10 or 11.
 
 Each layer has its own strength, from *Off* to 100% in steps of 10%, and they mix freely.
 
-1. **Hide vision cones.** Teammates' light gray wedges go back to the floor's gray (on a bombsite, back to the site's yellow). Your own cone can stay.
-2. **Hide teammates.** Each teammate icon (ring, arrow, portrait) is found as a whole and painted over with the map around it, so walls and site edges carry on straight through it.
-3. **Blend into the game.** The minimap is filled with the colors just outside it. Below 100%, the map (with cones and teammates already removed) shows through, blurred.
-4. **Your image.** A picture or animated GIF placed exactly over the minimap: cut to its circle, or the whole picture fitted inside, at 50–150% size.
+1. **Clean map.** The minimap is redrawn from a clean picture of the map, turned, scaled and placed exactly where Valorant draws it: no teammates, no vision cones, no pings. Your own icon shows through (**Show yourself**, on by default): it is found wherever it is by its pale-yellow outline, and only the inside of that outline and its tip come from the game. The game's own bombsite letters stay, except while an icon is right next to one. Where an icon reaches past the map's edge, the game around it is filled in. Just after a new map loads, before the map is placed, the minimap is filled with the game around it instead.
+2. **Blend into the game.** The minimap is filled with the colors just outside it. Below 100%, the clean map shows through, blurred.
+3. **Your image.** A picture or animated GIF placed exactly over the minimap: cut to its circle, or the whole picture fitted inside, at 50–150% size.
 
-The first two keep the map readable for viewers. The last two cover it.
+The first keeps the map readable for viewers. The other two cover it.
 
 ## How it works
 
 Everything runs on the GPU, and nothing waits on it.
 
 - Each frame, only the area around the minimap (about 530 × 530 px at 1080p) is copied. The frame itself is drawn straight to the output.
-- One pixel probes the minimap's thin light ring. That's how the filter knows the minimap is on screen, holds through flashes and menus, and fades in and out.
+- A tiny pass probes the minimap's thin light ring. That's how the filter knows the minimap is on screen, holds through flashes, and fades in and out. While the ring is gone (the buy menu, the scoreboard), the game shows untouched.
+- **Which map:** Valorant's own log names the map as a match loads. If it doesn't, or the map is new, a search on the CPU compares a tiny copy of the minimap with every map's picture.
+- **Where the map is:** each frame, the clean picture is matched to the minimap. First comes a search over 96 turns: all the way round, or near the predicted turn while the map is locked. Then two Gauss-Newton steps, on a blurred and then a sharp copy of the picture, solve for the turn, the scale and the position together. The result is filtered over time, so the map neither lags nor shakes. The clean map is only drawn while the tracker is sure it's right.
+- **Icons:** wherever the minimap is much more colorful or darker than the clean picture, something sits on the map. This test skips the last pixel or so inside the map's edge, where the game behind bleeds in; at the minimap's center (where your icon usually is), colour off the map counts too. Off the map's edge, those spots are filled with the game around them.
+- **Your own icon:** its own pass, alongside the tracking. Each 8 px cell where the outline's pale yellow is around casts 8 rays for a thin band of that colour 5-14 px out. Opposite rays give the ring's center; in a stack, where a teammate hides one side, the hits are fitted to a circle of the ring's known size instead. A shape check then confirms it on 8 spokes: a portrait inside (not pale, not flat like the floor), the ring at 8-9.5 px, little pale colour beyond. Finding the icon takes 5 of the 8 ring spokes; keeping it, from last frame's center, takes 3. If the outline's colour drops out for a frame, last frame's center is kept for up to 3 frames while that colour is still round it. The clean map shows the game inside the ring, and the tip where it is yellower than the map under it (a vision cone over a bombsite only lifts the site's colour).
 - Every 15 frames a tiny pass is read back to the CPU a few frames late, so it never stalls. Only when the filter isn't sure where the minimap is does it score other ring sizes and positions. A ring found twice in a row is taken and saved.
 - The layers are drawn only inside the cover's box.
+
+With the clean map on, all of this costs about 0.15 ms of GPU time per frame at 1080p, and about 0.18 ms with **Show yourself** (measured on an RX 7600). The passes run in "levels", where each level's passes only read what earlier levels made. That's because the most expensive thing on the GPU is a pass waiting for the one before it.
 
 `data/minimap-cover.effect` describes each pass.
 
 ## Network and privacy
 
-There is no account and no telemetry. The plugin makes one kind of request on its own: soon after OBS starts, then every few hours, the Update card asks `https://sindruid.com/streamtools/api/mapcover/update` for the newest version. That request carries nothing but the plugin's version (in its User-Agent), and the service doesn't count it. An update is downloaded only when you click Update on the settings page, and its SHA-256 is checked against that answer before the installer runs.
+There is no account and no telemetry. The plugin makes two kinds of request on its own. Both carry nothing but the plugin's version (in their User-Agent).
+
+- **The Update card.** Soon after OBS starts, then every few hours, it asks `https://sindruid.com/streamtools/api/mapcover/update` for the newest version. The service doesn't count it. An update is downloaded only when you click Update on the settings page, and its SHA-256 is checked against that answer before the installer runs.
+- **The maps.** For the clean map, the plugin downloads Valorant's list of maps and each map's minimap picture from [valorant-api.com](https://valorant-api.com), a community API that isn't Riot's. It saves them in OBS's `plugin_config/mapcover/maps/`. It fetches the list again once a week, or when Valorant loads a map it doesn't know yet.
+
+To know which map is loading, the plugin reads Valorant's log (`%LOCALAPPDATA%\VALORANT\Saved\Logs\ShooterGame.log`) on your PC. It only looks at the map's name, and nothing from the log leaves your PC.
 
 The settings page is served by the plugin itself, on `127.0.0.1` only, and loads nothing from the internet. Its address carries a random key, saved encrypted for your Windows user. Every API call needs that key, and requests from other websites are refused. The website and the update service are separate from the plugin and not part of this source.
 
@@ -46,7 +56,7 @@ The settings page is served by the plugin itself, on `127.0.0.1` only, and loads
 
 | Path | What |
 |---|---|
-| `src/` | The plugin. `plugin-main` registers everything. `cover.cpp` is the filter: its passes, finding the minimap, your image, and the preview picture. `picture.cpp` decodes your image with Windows' WIC. `server.cpp` is the loopback HTTP server the page talks to. `settings.cpp` is the page's API. `updater.cpp` is the Update card. `net.cpp` does HTTP over OBS's libcurl. |
+| `src/` | The plugin. `plugin-main` registers everything. `cover.cpp` is the filter: its passes, finding the minimap, tracking the map, your image, and the preview picture. `maps.cpp` downloads the maps' pictures and reads which map is loading from Valorant's log. `acquire.cpp` is the CPU search that finds the map and its place when the tracker can't. `picture.cpp` decodes your image with Windows' WIC. `server.cpp` is the loopback HTTP server the page talks to. `settings.cpp` is the page's API. `updater.cpp` is the Update card. `net.cpp` does HTTP over OBS's libcurl. |
 | `data/` | Installed to `mapcover/data/`: the shader (`minimap-cover.effect`), `locale/`, the settings page (`settings/`) and the Update card (`update/`). |
 | `tools/package.py` | Builds the release dll (`--build`), then the installer and the zip in `dist/`. |
 | `tools/settings-dev.mjs` | Serves the settings page with a fake OBS, to work on it without OBS (see the file for the states it can fake). |

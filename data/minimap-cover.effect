@@ -1,40 +1,68 @@
-// Valorant Map Cover 2.1 shader: Rigid Map-Space Clean Atlas + Shadow-Free Structural Chord Inpainting +
-// Crisp Cone Un-Lifting + Geometric Own-Icon/Cone Tracking + Motion-Compensated Temporal Stabilization.
+// Valorant Map Cover shader: the minimap redrawn from a clean picture of the map.
+//
+// Each map's clean minimap picture (no teammates, no you, no cones, no markers) comes from the map
+// catalog (src/maps.cpp). Each frame the filter finds exactly where the game draws that map: a turn
+// (theta), a scale and the picture point at the ring's center (the pivot). It then draws the clean
+// picture over the minimap. The game shows through only where the minimap is see-through, minus
+// any icon that reaches over the edge of the map; and the game's own bombsite letters stay (the
+// pictures don't have them).
+//
+// Passes, each frame the clean layer is on (C++ side: cover.cpp prepare()):
+//   DetectPre 32x4      the ring's probes and the floor's samples, one a pixel
+//   Detect   1x1        ... summed: the minimap is on screen (state, held through flashes)
+//   Rot      96x8       96 turns scored against the map (8 chunks of 32 samples): all round in
+//                       3.75 deg steps, or while locked +-45 deg around the prediction in 0.94 deg
+//   Pick     4x1        ... summed; the best turn, refined; or the prediction when it agrees
+//   GNTerms  256x64 x2  Gauss-Newton: each of 64x64 pixels' part of the normal equations (4 banks)
+//   GNSum    32x8   x2  ... summed 8x8 at a time
+//   GNSolve  4x1    x2  ... summed and solved: on the mid-blurred map (the most blurred one after a
+//                       jump of the turn), then the sharp one; the last also filters over time and
+//                       keeps the lock
+//   Feat     64x64      how much each spot of the minimap looks like map (only read back, for the
+//                       CPU search when the tracker has lost the map)
+//   Fore     1/8        blocks where something that isn't the map sits on it (icons, markers; only
+//                       inside the ring)
+//   Grow     1/8        ... grown by an icon's size, so icons reaching past the map are found too
+//                       (1/16 above 1620p)
+//   Boundary 48x2, Fill 1/8: the colours around the minimap (blend, and the cover while not locked)
+//   Combined            the output, only inside the cover's box
+//
+// Speed: every loop has a fixed count and no branch around its fetches, and is unrolled, so a pixel's
+// fetches all go out at once instead of one waiting on the next (tiny passes are latency-bound). What
+// costs most is a pass reading what the pass before it wrote: the GPU drains first (~5-10 us). So
+// the C++ side runs the passes in levels, each level's passes reading only what earlier levels
+// made (one drain a level): the copy; DetectPre, Boundary, Rot; Detect, Fill, Pick; GNTerms; GNSum;
+// GNSolve; GNTerms, Fore; GNSum, Grow; GNSolve; Combined.
 //
 // All positions are in source pixels (pixel centers at +0.5). `k` = source height / 1080.
+// Pose: p = centre + sigma * R(theta) * (u - pivot), u in reference pixels (0..ref_n).
+// Stored as (theta, ln sigma, pivot.x, pivot.y). The tracking state (4x1, pose_tex):
+//   [0] (theta, ln sigma, pivot)  [1] (turn speed, pivot speed, match)  [2] (lock 0..1, lost s, -, -)
+//   [3] (cos theta, sin theta, 1/sigma, -) for drawing
 
 uniform float4x4 ViewProj;
 uniform texture2d image;      // copy of the frame around the minimap (sRGB values)
 uniform texture2d state_tex;  // 1x1 state: (on, absent_s, vis, since_s)
+uniform texture2d det_tex;    // 32x4 DetectPre
 uniform texture2d bnd;        // 48x2 boundary colors and positions
 uniform texture2d bnd_prev;   // last frame's boundary
-uniform texture2d small;      // 1/8 size: r=teal, g=own_ring, b=spike_yellow, a=teal
-uniform texture2d clean;      // cleaned region (alpha = 1 - mate_mask; 254/255 = own icon)
-uniform texture2d blur_small; // Half/Gauss input; Combined blurred cleaned region
-uniform texture2d mask_prev;  // last frame's held teammate mask
-uniform texture2d mask_tex;   // this frame's held teammate mask
-uniform texture2d cand_tex;   // 1/2-size teammate icon-center candidates
-uniform texture2d cells_tex;  // 1/8-size best teammate icon center per 8x8 block
-uniform texture2d hist_prev;  // last frame's steadied cleaned region
+uniform texture2d fill_tex;   // 1/8 region: the boundary colours spread over the minimap
+uniform texture2d clean;      // the cleaned region (only for the blend's blur)
+uniform texture2d blur_small; // Half/Gauss input; Combined: the blurred cleaned region
 uniform texture2d overlay;    // user image (premultiplied alpha, sRGB)
 
-// V2 textures
-uniform texture2d own_prev;     // 1x1 last frame's own icon (x, y, angle, conf)
-uniform texture2d own_tex;      // 1x1 this frame's own icon (x, y, angle, conf)
-uniform texture2d own_cand;     // 64x64 own icon candidates
-uniform texture2d own_cells;    // 16x16 max-pooled own icon candidates
-uniform texture2d feat_cur;     // 128x128 current minimap silhouette features
-uniform texture2d atlas_feat;   // 256x256 canonical atlas silhouette features
-uniform texture2d atlas_col;    // 768x768 canonical clean map RGB + clean_conf
-uniform texture2d atlas_meta;   // 768x768 canonical (map_votes, bg_votes, outline_ema, site_ema)
-uniform texture2d pose_prev;    // 2x1 previous pose
-uniform texture2d pose_tex;     // 2x1 current pose: [0]=(theta, tx, ty, quality), [1]=(prev_theta, prev_tx, prev_ty, bad_time)
-uniform texture2d pose_coarse;  // 72x1 coarse rotation search results
-uniform texture2d gn_red;       // 48x16 Gauss-Newton normal-equation partial sums
-uniform texture2d cone_tex;     // full-size cone mask: (cone_strength, is_site, is_own, is_on_map)
-uniform texture2d pyr_map;      // pull-push pyramid level (also generic input for PyrDown/PyrUp)
-uniform texture2d pyr_map_up;   // pull-push upsampled clean map floor/site color
-uniform texture2d pyr_bg_up;    // pull-push upsampled shadow-free live 3D background color
+uniform texture2d ref_col;    // ref_n^2 clean map, premultiplied sRGB, full mip chain
+uniform texture2d ref_lum;    // ref_n^2: (luminance premultiplied, d/du, d/dv, alpha), blurred ~1.35 px
+uniform texture2d ref_gn;     // the level this GN iteration uses: (alpha, d/du, d/dv) blurred 8, 4 or 2 px
+uniform texture2d ref_lo;     // (ref_n/8)^2: alpha blurred 8 ref px (turn search)
+uniform texture2d rot_tex;    // 96x8 partial turn scores
+uniform texture2d pose_prev;  // 4x1 last frame's tracking state
+uniform texture2d pose_tex;   // 4x1 tracking state being built (or this frame's, after the last GNSolve)
+uniform texture2d gn_terms;   // 256x64 normal-equation terms (4 banks of 64x64)
+uniform texture2d gn_red;     // 32x8 ... summed 8x8 at a time
+uniform texture2d fore_tex;   // 1/8 region: something on the map
+uniform texture2d grow_tex;   // 1/8 region: ... grown, and your icon's center (from own_tex)
+uniform texture2d own_tex;    // 1/8 region: your own icon's center (PSOwn)
 
 uniform float2 reg_origin;
 uniform float2 reg_size;
@@ -42,7 +70,6 @@ uniform float2 src_size;
 uniform float2 centre;
 uniform float radius;
 uniform float k;
-uniform bool keep_own;
 
 uniform float fit_mode;
 uniform float fit_r0;
@@ -58,7 +85,7 @@ uniform float t;
 
 uniform float s_blend;
 uniform float s_mates;
-uniform float s_cones;
+uniform float s_self;      // 1: your own icon shows through the clean map
 uniform float blur_mode;
 uniform float blur_px;
 uniform float2 blur_dir;
@@ -70,14 +97,17 @@ uniform float img_scale;
 uniform bool img_round;
 uniform bool debug;
 uniform bool out_linear;
-uniform float mask_valid;
-uniform float2 mask_origin;
-uniform float2 mask_size;
+uniform bool have_clean;
 
-uniform float gn_step;
-uniform float atlas_span;
-uniform float atlas_reset;
-uniform float2 pyr_texel;
+uniform float ref_n;       // reference size (1024)
+uniform float4 seed;       // a pose to start from (reset: a new map; or the CPU search's result)
+uniform float seed_on;     // 1: start from `seed` this frame
+uniform float reset;       // 1: forget the lock (a new map)
+uniform float gn_photo;    // weight of the luminance term; < 0: the first iteration (see PSGNTerms)
+uniform float gn_final;    // 1: the last GNSolve (filter and lock)
+uniform float2 fore_size;  // Fore/Grow size (texels)
+uniform float fore_cell;   // ... px a texel (8, or 16 above 1620p)
+uniform float reach;       // how far an icon reaches past what's found of it (px)
 
 sampler_state lin {
 	Filter = Linear;
@@ -107,12 +137,14 @@ VertData VSDefault(VertData v_in)
 #define NB 48
 #define TAU 6.2831853
 #define PI 3.14159265
-#define FLOOR_GREY float3(0.4588, 0.4588, 0.4588)   // Valorant minimap floor, 117/255
+#define FLOOR_GREY float3(0.4588, 0.4588, 0.4588)
 #define LUMA float3(0.2126, 0.7152, 0.0722)
-#define MATE_HOLD 0.09
-#define MATE_SPAN 0.20
-#define CAND_DIRS 16
-#define TEAL_HIT 0.4
+#define NROT 96
+#define NCH 8
+#define GN_G 64
+#define GN_SPAN 0.92
+#define TH_SCALE 300.0   // theta and ln sigma are solved scaled up, so the 4x4 system is well conditioned
+#define Q_GOOD 0.42      // the map matches at least this well: locked
 
 // ---------------------------------------------------------------- basic helpers
 
@@ -165,197 +197,190 @@ float3 to_out(float3 c)
 	return c;
 }
 
-// Rigid 2D transforms between normalized ring space q = (px - centre)/radius and canonical atlas a
-float2 rot2(float2 v, float ang)
-{
-	float c = cos(ang);
-	float s = sin(ang);
-	return float2(c * v.x - s * v.y, s * v.x + c * v.y);
-}
-
 float wrap_angle(float a)
 {
-	a = a - TAU * floor((a + PI) / TAU);
-	return a;
+	return a - TAU * floor((a + PI) / TAU);
 }
 
-float2 q_to_a(float2 q, float4 p)
+float4 pose_at(int i)
 {
-	return rot2(q, p.x) + p.yz;
+	return pose_tex.SampleLevel(pt, float2((float(i) + 0.5) / 4.0, 0.5), 0.0);
 }
 
-float2 a_to_q(float2 a, float4 p)
+float4 prev_at(int i)
 {
-	return rot2(a - p.yz, -p.x);
+	return pose_prev.SampleLevel(pt, float2((float(i) + 0.5) / 4.0, 0.5), 0.0);
 }
 
-float2 a_to_uv(float2 a)
+// Screen offset from the ring's center -> reference pixels; rt = (cos, sin, 1/sigma) as in pose [3].
+float2 to_ref_t(float2 d, float4 ps, float4 rt)
 {
-	return a / (2.0 * atlas_span) + 0.5;
+	return ps.zw + float2(rt.x * d.x + rt.y * d.y, -rt.y * d.x + rt.x * d.y) * rt.z;
 }
 
-float2 uv_to_a(float2 uv)
+float2 to_ref(float2 d, float4 ps)
 {
-	return (uv - 0.5) * (2.0 * atlas_span);
+	float c = cos(ps.x);
+	float s = sin(ps.x);
+	return ps.zw + float2(c * d.x + s * d.y, -s * d.x + c * d.y) * exp(-ps.y);
 }
 
-bool in_atlas_uv(float2 uv)
+// ---------------------------------------------------------------- what the map looks like live
+
+// Bombsite yellow, with or without a cone over it.
+float site_col(float3 c)
 {
-	return uv.x >= 0.005 && uv.y >= 0.005 && uv.x <= 0.995 && uv.y <= 0.995;
+	return (1.0 - smoothstep(0.05, 0.07, abs(c.r - c.g))) * smoothstep(0.04, 0.06, c.g - c.b) * smoothstep(0.43, 0.47, c.g);
 }
 
-// ---------------------------------------------------------------- color classifiers
-
-// Dimming-tolerant teammate teal: hue ~165 (hf 0.60..0.88), saturation 0.45..0.72.
-// Works even when the minimap dims under buy/esc overlays (mx down to ~0.46), while rejecting
-// duller spawn barriers (sat <= 0.41) and hypersaturated teal 3D scenery (sat >= 0.78).
-float tealness(float3 c)
+// A bombsite's letter (not in the reference): the site's hue (red = green, above blue), dark and
+// dull (your own icon's yellow is bright and strong).
+float letter(float3 c)
 {
-	float mx = max(c.r, max(c.g, c.b));
-	float mn = min(c.r, min(c.g, c.b));
-	float ch = mx - mn;
-	if (ch < 1e-3 || c.g < mx)
-		return 0.0;
-	float sat = ch / mx;
-	float hf = (c.b - c.r) / ch;
-	return smoothstep(0.44, 0.50, sat) * (1.0 - smoothstep(0.69, 0.75, sat))
-		* smoothstep(0.46, 0.56, mx) * smoothstep(0.30, 0.36, ch)
-		* smoothstep(0.58, 0.66, hf) * (1.0 - smoothstep(0.85, 0.91, hf));
+	return (1.0 - smoothstep(0.03, 0.05, abs(c.r - c.g))) * smoothstep(0.04, 0.06, c.g - c.b) *
+	       (1.0 - smoothstep(0.15, 0.18, chroma(c))) * (1.0 - smoothstep(0.40, 0.45, lv(c)));
 }
 
-// Partly-covered teal (bilinear tap straddling a 1px teal ring and map floor/wall/site).
-float teal_soft(float3 c)
+// Your own icon's outline: pale yellow, bright and a little yellow (a teammate's is teal, the spike's
+// icon a strong yellow, the map's outlines white, a cone only lifts the grey).
+float own_col(float3 c)
 {
-	float mx = max(c.r, max(c.g, c.b));
-	float mn = min(c.r, min(c.g, c.b));
-	float ch = mx - mn;
-	if (ch < 1e-3 || c.g < mx)
-		return 0.0;
-	float sat = ch / mx;
-	float hf = (c.b - c.r) / ch;
-	return smoothstep(0.28, 0.35, sat) * (1.0 - smoothstep(0.74, 0.80, sat)) * smoothstep(0.11, 0.17, c.g - c.r)
-		* smoothstep(0.38, 0.46, hf) * (1.0 - smoothstep(0.88, 0.95, hf));
+	float y = 0.5 * (c.r + c.g) - c.b;
+	return smoothstep(0.62, 0.70, lv(c)) * smoothstep(0.02, 0.05, y) * (1.0 - smoothstep(0.28, 0.34, y)) *
+	       (1.0 - smoothstep(0.08, 0.12, abs(c.r - c.g)));
 }
 
-// Teal arrow washed out under a bright vision cone (~150,213,200).
-float pale_teal(float3 c)
+// Whether p is inside your own icon's ring, and the ring's center (xy: offset from p; z: 1 if found).
+// On 8 rays the ring is a thin band of own_col 5-11 px out, with no own_col 3 px further (a bombsite
+// under a cone is pale yellow too, but not thin). The filled tip and the spike's icon over the ring can fail a ray or two.
+// Opposite rays give the center along their line (a chord's middle), solved by least squares. In a stack
+// a teammate's icon can hide one side of the ring: then the hits are fitted to a circle of the ring's
+// known size instead. own_check then confirms the ring's shape around the center found.
+#define OWN_R 8.2
+float3 own_ring(float2 p)
 {
-	float mx = max(c.r, max(c.g, c.b));
-	float mn = min(c.r, min(c.g, c.b));
-	float ch = mx - mn;
-	if (ch < 1e-3 || c.g < mx - 0.02)
-		return 0.0;
-	float sat = ch / mx;
-	float hf = (c.b - c.r) / ch;
-	return smoothstep(0.55, 0.65, mx) * smoothstep(0.13, 0.18, sat) * smoothstep(0.44, 0.54, hf) * (1.0 - smoothstep(0.92, 1.0, hf));
+	float tb[8];
+	float n = 0.0;
+	[loop] for (int i = 0; i < 8; i++) {
+		// a ray's samples (1.5 px apart, 5-14 px out) first, so they are fetched together
+		float2 dir = float2(cos(float(i) * (TAU / 8.0)), sin(float(i) * (TAU / 8.0))) * k;
+		float oc[7];
+		[unroll] for (int s = 0; s < 7; s++)
+			oc[s] = own_col(rgb_at0(p + dir * (5.0 + 1.5 * float(s))));
+		float best = 0.5;
+		float at = 0.0;
+		[unroll] for (int s2 = 0; s2 < 5; s2++) {
+			float v = oc[s2] * (1.0 - oc[s2 + 2]);
+			at = v > best ? 5.0 + 1.5 * float(s2) : at;
+			best = max(best, v);
+		}
+		tb[i] = at * k;
+		n += at > 0.0 ? 1.0 : 0.0;
+	}
+	if (n < 4.0)
+		return float3(0.0, 0.0, 0.0);
+	float3 m = float3(0.0, 0.0, 0.0); // the normal matrix (xx, xy, yy)
+	float2 rhs = float2(0.0, 0.0);
+	[unroll] for (int j = 0; j < 4; j++) {
+		float2 dir = float2(cos(float(j) * (TAU / 8.0)), sin(float(j) * (TAU / 8.0)));
+		float chord = tb[j] + tb[j + 4];
+		bool ok = tb[j] > 0.0 && tb[j + 4] > 0.0 && chord > 10.0 * k && chord < 22.0 * k;
+		float w = ok ? 1.0 : 0.0;
+		m += w * float3(dir.x * dir.x, dir.x * dir.y, dir.y * dir.y);
+		rhs += w * dir * (0.5 * (tb[j] - tb[j + 4]));
+	}
+	float det = m.x * m.z - m.y * m.y;
+	if (n >= 5.0 && det >= 0.25)
+		return float3(float2(m.z * rhs.x - m.y * rhs.y, m.x * rhs.y - m.y * rhs.x) / det, 1.0);
+	// One side only: Gauss-Newton on |hit - center| = OWN_R * k (no fetches, the hits are in tb).
+	float2 o = float2(0.0, 0.0);
+	float ok = 1.0;
+	[loop] for (int it = 0; it < 4; it++) {
+		float3 a = float3(0.0, 0.0, 0.0);
+		float2 b = float2(0.0, 0.0);
+		[unroll] for (int i2 = 0; i2 < 8; i2++) {
+			float2 q = tb[i2] * float2(cos(float(i2) * (TAU / 8.0)), sin(float(i2) * (TAU / 8.0))) - o;
+			float ql = max(length(q), 0.001);
+			float2 u = q / ql;
+			float w = tb[i2] > 0.0 ? 1.0 : 0.0;
+			a += w * float3(u.x * u.x, u.x * u.y, u.y * u.y);
+			b += w * u * (ql - OWN_R * k);
+		}
+		float gdet = a.x * a.z - a.y * a.y;
+		ok = gdet < 0.25 * n * n / 16.0 ? 0.0 : ok;
+		o += gdet > 1e-4 ? float2(a.z * b.x - a.y * b.y, a.x * b.y - a.y * b.x) / gdet : float2(0.0, 0.0);
+	}
+	float e2 = 0.0;
+	[unroll] for (int i3 = 0; i3 < 8; i3++) {
+		float e = length(tb[i3] * float2(cos(float(i3) * (TAU / 8.0)), sin(float(i3) * (TAU / 8.0))) - o) - OWN_R * k;
+		e2 += tb[i3] > 0.0 ? e * e : 0.0;
+	}
+	if (ok < 0.5 || e2 > n * (1.8 * k) * (1.8 * k) || dot(o, o) > 81.0 * k * k)
+		return float3(0.0, 0.0, 0.0);
+	return float3(o, 1.0);
 }
 
-// Saturated yellow of the spike icon.
-float own_yellow(float3 c)
+// The ring's shape around a center c, on 8 spokes: the portrait inside (not pale, and not flat like the
+// floor), the pale-yellow ring 8-9.5 px out on enough spokes (a stack can hide up to half of it), little pale
+// colour 13.5 px out. This rejects a bombsite's corner and the map's outlines that pass the rays.
+// `need`: the ring's hits needed (more to find the icon than to keep it). Returns 0, or a weight that
+// grows steeply with the ring's hits (a center a little off finds fewer).
+float own_check(float2 c, float need)
 {
-	return smoothstep(0.55, 0.65, min(c.r, c.g)) * (1.0 - smoothstep(0.45, 0.55, c.b / max(min(c.r, c.g), 1e-3)));
+	float fi = 0.0, fr = 0.0, fo = 0.0, ys = 0.0, ls = 0.0;
+	float3 s1 = float3(0.0, 0.0, 0.0), s2 = float3(0.0, 0.0, 0.0);
+	[loop] for (int i = 0; i < 8; i++) {
+		float an = (float(i) + 0.5) * (TAU / 8.0);
+		float2 dir = float2(cos(an), sin(an)) * k;
+		float3 ci = rgb_at0(c + dir * 4.0);
+		float3 ca = rgb_at0(c + dir * 8.0);
+		float3 cb = rgb_at0(c + dir * 9.5);
+		float3 co = rgb_at0(c + dir * 13.5);
+		fi += own_col(ci) > 0.5 ? 1.0 : 0.0;
+		s1 += ci;
+		s2 += ci * ci;
+		float oa = own_col(ca), ob = own_col(cb);
+		float3 cr = oa >= ob ? ca : cb;
+		float on = max(oa, ob) > 0.5 ? 1.0 : 0.0;
+		fr += on;
+		ys += on * (0.5 * (cr.r + cr.g) - cr.b);
+		ls += on * lv(cr);
+		fo += own_col(co) > 0.5 ? 1.0 : 0.0;
+	}
+	float3 mu = s1 / 8.0;
+	float sd = dot(sqrt(max(s2 / 8.0 - mu * mu, 0.0)), float3(1.0, 1.0, 1.0) / 3.0);
+	ys /= max(fr, 1.0);
+	ls /= max(fr, 1.0);
+	bool ok = fi <= 2.0 && fr >= need && fo <= 3.0 && (ys > 0.12 || (fr >= 6.0 && ys > 0.095)) && ls > 0.75 && sd > 0.09;
+	float w = fr / 8.0;
+	w *= w;
+	return ok ? w * w : 0.0;
 }
 
-// Pale yellow of your own agent icon's ring & directional tip.
-float own_ring(float3 c)
-{
-	float m = min(c.r, c.g);
-	float q = c.b / max(m, 1e-3);
-	return smoothstep(0.74, 0.82, m) * (1.0 - smoothstep(0.05, 0.08, abs(c.r - c.g)))
-		* (1.0 - smoothstep(0.74, 0.82, q)) * smoothstep(0.45, 0.55, q);
-}
-
-float own_ring_loose(float3 c)
-{
-	float m = min(c.r, c.g);
-	float q = c.b / max(m, 1e-3);
-	return (m > 0.65 && c.g > c.r - 0.03 && abs(c.r - c.g) < 0.08 && c.b < m - 0.04 && q < 0.93 && q > 0.48) ? 1.0 : 0.0;
-}
-
-// Enemy red ring / portrait highlight (don't bake spotted enemies into the static map atlas).
-float enemy_red(float3 c)
-{
-	float mx = max(c.r, max(c.g, c.b));
-	return smoothstep(0.50, 0.62, c.r) * smoothstep(0.24, 0.34, c.r - max(c.g, c.b)) * step(mx - 0.01, c.r);
-}
-
-float greyness(float3 c)
-{
-	return 1.0 - smoothstep(0.016, 0.036, chroma(c));
-}
-
-float cone_grey(float3 c)
-{
-	return 1.0 - smoothstep(0.016, 0.028, chroma(c));
-}
-
-// Clean walkable or raised map floor (without vision cone).
-float is_floor_clean(float3 c)
+// Map: the grey floor (raised floor, cones and white outlines too) or a bombsite.
+float mapness(float3 c)
 {
 	float v = lv(c);
-	return greyness(c) * smoothstep(0.415, 0.435, v) * (1.0 - smoothstep(0.59, 0.625, v));
+	float grey = 1.0 - smoothstep(0.035, 0.055, chroma(c));
+	return max(grey * smoothstep(0.38, 0.42, v) * (1.0 - smoothstep(0.95, 0.99, v)), site_col(c));
 }
 
-// Clean bombsite yellow (including slightly darker olive near site border/letter).
-float is_site_clean(float3 c)
+// Strongly coloured (an icon, a marker, the game behind): says nothing about where the map is.
+float colored(float3 c)
 {
-	return (1.0 - smoothstep(0.022, 0.038, abs(c.g - c.r)))
-		* smoothstep(0.05, 0.075, c.g - c.b) * (1.0 - smoothstep(0.165, 0.20, c.g - c.b))
-		* smoothstep(0.48, 0.53, c.g) * (1.0 - smoothstep(0.65, 0.69, c.g));
+	return smoothstep(0.16, 0.22, chroma(c)) * (1.0 - site_col(c));
 }
 
-// Coned bombsite yellow (+63/255 lift over site yellow, or +90 for own cone).
-float is_site_coned(float3 c)
-{
-	return (1.0 - smoothstep(0.024, 0.042, abs(c.g - c.r)))
-		* smoothstep(0.05, 0.075, c.g - c.b) * (1.0 - smoothstep(0.175, 0.215, c.g - c.b))
-		* smoothstep(0.65, 0.69, c.g) * (1.0 - smoothstep(0.97, 0.995, c.g));
-}
-
-// White map exterior outline / interior ledge line.
-float is_white_line(float3 c)
-{
-	return greyness(c) * smoothstep(0.81, 0.88, lv(c));
-}
-
-// Buy-phase cyan barrier (duller than teammate teal: sat 0.20..0.44).
-float is_cyan_barrier(float3 c)
-{
-	float mx = max(c.r, max(c.g, c.b));
-	float mn = min(c.r, min(c.g, c.b));
-	float ch = mx - mn;
-	if (ch < 1e-3 || c.g < mx - 0.02)
-		return 0.0;
-	float sat = ch / mx;
-	float hf = (c.b - c.r) / ch;
-	return smoothstep(0.18, 0.24, sat) * (1.0 - smoothstep(0.40, 0.45, sat))
-		* smoothstep(0.52, 0.62, mx) * smoothstep(0.55, 0.65, hf) * (1.0 - smoothstep(0.88, 0.95, hf));
-}
-
-// Any map-interior color (floor, raised floor, site, cone-over-floor, cone-over-site, cyan barrier).
-float on_map_color(float3 c)
-{
-	float v = lv(c);
-	float fl_or_cone = greyness(c) * smoothstep(0.415, 0.435, v) * (1.0 - smoothstep(0.89, 0.92, v));
-	return max(max(fl_or_cone, max(is_site_clean(c), is_site_coned(c))), is_cyan_barrier(c));
-}
-
-// Clean un-coned map color (floor, site, outline, cyan barrier).
-float on_map_clean(float3 c)
-{
-	return max(max(is_floor_clean(c), is_site_clean(c)), max(is_white_line(c), is_cyan_barrier(c)));
-}
-
-// ---------------------------------------------------------------- detection & fit (unchanged core, reliable)
+// ---------------------------------------------------------------- detection & fit (finding the ring)
 
 float3 ring_probe(float2 c, float R, float a, float tol)
 {
 	float2 d = float2(cos(a), sin(a));
-	float on0 = dot(rgb_at(c + d * R), LUMA);
-	float on = max(on0, max(dot(rgb_at(c + d * (R - tol)), LUMA), dot(rgb_at(c + d * (R + tol)), LUMA)));
-	if (tol > 1.5 * k)
-		on = max(on, max(dot(rgb_at(c + d * (R - 0.5 * tol)), LUMA), dot(rgb_at(c + d * (R + 0.5 * tol)), LUMA)));
-	float off = max(dot(rgb_at(c + d * (R - tol - 3.0 * k)), LUMA), dot(rgb_at(c + d * (R + tol + 3.0 * k)), LUMA));
+	float on0 = dot(rgb_at0(c + d * R), LUMA);
+	float on = max(on0, max(dot(rgb_at0(c + d * (R - tol)), LUMA), dot(rgb_at0(c + d * (R + tol)), LUMA)));
+	float mid = max(dot(rgb_at0(c + d * (R - 0.5 * tol)), LUMA), dot(rgb_at0(c + d * (R + 0.5 * tol)), LUMA));
+	on = tol > 1.5 * k ? max(on, mid) : on;
+	float off = max(dot(rgb_at0(c + d * (R - tol - 3.0 * k)), LUMA), dot(rgb_at0(c + d * (R + tol + 3.0 * k)), LUMA));
 	float head = max(min(off, 1.0 - off), 0.15);
 	float cc = on - off;
 	float rel = cc / head;
@@ -370,7 +395,7 @@ float2 probe(int i)
 float3 fit_score(float2 c, float R)
 {
 	float3 acc = float3(0.0, 0.0, 0.0);
-	for (int i = 0; i < PROBES; i++)
+	[unroll] for (int i = 0; i < PROBES; i++)
 		acc += ring_probe(c, R, (float(i) + 0.5) * (TAU / float(PROBES)), k);
 	return acc / float(PROBES);
 }
@@ -378,37 +403,48 @@ float3 fit_score(float2 c, float R)
 float3 fit_score_coarse(float2 c, float R)
 {
 	float3 acc = float3(0.0, 0.0, 0.0);
-	for (int i = 0; i < 16; i++)
+	[unroll] for (int i = 0; i < 16; i++)
 		acc += ring_probe(c, R, (float(i) + 0.5) * (TAU / 16.0), 3.0 * k);
 	return acc / 16.0;
 }
 
 #define FLOOR_PTS 96
-float floor_share()
+float floor_hit(int i)
 {
-	float n = 0.0;
-	int _lim1 = (k > 0.0) ? (FLOOR_PTS) : (0);
-	for (int i = 0; i < _lim1; i++) {
-		float rr = 0.95 * radius * sqrt((float(i) + 0.5) / float(FLOOR_PTS));
-		float an = float(i) * 2.39996323;
-		float3 c = rgb_at0(centre + float2(cos(an), sin(an)) * rr);
-		float mx = max(c.r, max(c.g, c.b));
-		float mn = min(c.r, min(c.g, c.b));
-		n += (mx - mn < 0.022 && abs(mx - FLOOR_GREY.r) < 0.024) ? 1.0 : 0.0;
-	}
-	return n / float(FLOOR_PTS);
+	float rr = 0.95 * radius * sqrt((float(i) + 0.5) / float(FLOOR_PTS));
+	float an = float(i) * 2.39996323;
+	float3 c = rgb_at0(centre + float2(cos(an), sin(an)) * rr);
+	float mx = max(c.r, max(c.g, c.b));
+	float mn = min(c.r, min(c.g, c.b));
+	return (mx - mn < 0.022 && abs(mx - FLOOR_GREY.r) < 0.024) ? 1.0 : 0.0;
+}
+
+// 32x4: row 0 probe x of the ring (hits, near hits); rows 1-3 floor samples (32 a row).
+
+// 32x4: row 0 probe x of the ring (hits, near hits, 0); rows 1-3 floor samples (0, 0, floor).
+float4 PSDetectPre(VertData v_in) : TARGET
+{
+	int x = int(v_in.uv.x * 32.0);
+	int y = int(v_in.uv.y * 4.0);
+	if (y == 0)
+		return float4(probe(x), 0.0, 1.0);
+	return float4(0.0, 0.0, floor_hit((y - 1) * 32 + x), 1.0);
 }
 
 float4 PSDetect(VertData v_in) : TARGET
 {
 	float4 s = state_tex.Sample(pt, float2(0.5, 0.5));
-	float2 hits = float2(0.0, 0.0);
-	for (int i = 0; i < PROBES; i++)
-		hits += probe(i);
-	hits /= float(PROBES);
+	// 32x4 summed with 16x2 bilinear taps of 2x2 texels each
+	float3 acc = float3(0.0, 0.0, 0.0);
+	[unroll] for (int y = 0; y < 2; y++) {
+		[unroll] for (int x = 0; x < 16; x++)
+			acc += det_tex.SampleLevel(lin, float2((float(x) * 2.0 + 1.0) / 32.0, (float(y) * 2.0 + 1.0) / 4.0), 0.0).rgb;
+	}
+	acc *= 4.0;
+	float2 hits = acc.xy / float(PROBES);
+	float fl = acc.z / float(FLOOR_PTS);
 
 	bool was_on = s.r > 0.5;
-	float fl = floor_share();
 	bool seen = hits.x >= 0.5 || (was_on && hits.y >= 0.45) || (fl >= 0.08 && hits.y >= 0.15) || (was_on && fl >= 0.06);
 	float absent = seen ? 0.0 : s.g + dt;
 	bool on = seen || (was_on && absent < hold);
@@ -417,6 +453,7 @@ float4 PSDetect(VertData v_in) : TARGET
 	return float4(on ? 1.0 : 0.0, min(absent, 100.0), vis, min(since, 1000.0));
 }
 
+// 80x17: Fit hypotheses (rows 0-15); row 16 reads back the state, the ring's fit and the tracking.
 float4 PSFit(VertData v_in) : TARGET
 {
 	float x = floor(v_in.uv.x * 80.0);
@@ -426,6 +463,8 @@ float4 PSFit(VertData v_in) : TARGET
 			return state_tex.Sample(pt, float2(0.5, 0.5));
 		if (x < 1.5)
 			return float4(fit_score(centre, radius), 1.0);
+		if (x < 4.5)
+			return pose_at(int(x) - 2);
 		return float4(0.0, 0.0, 0.0, 0.0);
 	}
 	if (fit_mode < 0.5)
@@ -449,7 +488,7 @@ float4 PSFit(VertData v_in) : TARGET
 	return float4(fit_mode < 1.5 ? fit_score_coarse(c, R) : fit_score(c, R), 1.0);
 }
 
-// ---------------------------------------------------------------- boundary (blend)
+// ---------------------------------------------------------------- the colours around the minimap
 
 float3 bpoint(int i)
 {
@@ -478,1755 +517,575 @@ float4 PSBoundary(VertData v_in) : TARGET
 	return float4(c, b.z);
 }
 
-// ---------------------------------------------------------------- 1/8 summary copy
-
-float4 PSDown(VertData v_in) : TARGET
-{
-	float2 c = (floor(v_in.uv * reg_size / 8.0) * 8.0 + 4.0);
-	float tl = 0.0;
-	float oy = 0.0;
-	float sp = 0.0;
-	int _lim2 = (k > 0.0) ? (12) : (0);
-	for (int j = 0; j < _lim2; j++) {
-		int _lim3 = (k > 0.0) ? (12) : (0);
-		for (int i = 0; i < _lim3; i++) {
-			float3 s4 = image.SampleLevel(lin, (c + float2(float(i) * 2.0 - 11.0, float(j) * 2.0 - 11.0)) / reg_size, 0.0).rgb;
-			tl = max(tl, max(tealness(s4), teal_soft(s4)));
-			oy = max(oy, own_ring_loose(s4));
-			sp = max(sp, own_yellow(s4));
-		}
-	}
-	return float4(tl, oy, sp, tl);
-}
-
-float4 small_near(float2 uv, int n)
-{
-	float2 cs = 8.0 / reg_size;
-	float4 zw = float4(0.0, 0.0, 0.0, 0.0);
-	for (int j = -n; j <= n; j++)
-		for (int i = -n; i <= n; i++)
-			zw = max(zw, small.SampleLevel(pt, uv + float2(float(i), float(j)) * cs, 0.0));
-	return zw;
-}
-
-// ---------------------------------------------------------------- your own agent icon finder (anywhere on map!)
-
-bool near_spike_yellow(float2 px)
-{
-	for (int d = 0; d < 4; d++) {
-		float2 v = float2(d == 0 ? 2.5 : (d == 1 ? -2.5 : 0.0), d == 2 ? 2.5 : (d == 3 ? -2.5 : 0.0)) * k;
-		if (own_yellow(rgb_at0(px + v)) > 0.5)
-			return true;
-	}
-	return false;
-}
-
-// 64x64 over the minimap circle: finds your own pale-yellow ring center + pointed tip direction.
-float4 PSOwnCand(VertData v_in) : TARGET
-{
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	if (!(st.r > 0.5 || st.b > 0.0))
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float2 q = v_in.uv * 2.0 - 1.0;
-	if (length(q) > 0.94)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float2 px = centre + q * radius;
-	float2 ruv = (px - reg_origin) / reg_size;
-	if (small_near(ruv, 1).g < 0.3)
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	float sc = radius / 210.5;
-	float hits = 0.0;
-	float thin_hits = 0.0;
-	float teal_hits = 0.0;
-	float2 off = float2(0.0, 0.0);
-	float2 res = float2(0.0, 0.0);
-	int _lim4 = (k > 0.0) ? (16) : (0);
-	for (int i = 0; i < _lim4; i++) {
-		float an = (float(i) + 0.5) * (TAU / 16.0);
-		float2 u = float2(cos(an), sin(an));
-		float found = -1.0;
-		for (int s = 0; s < 10; s++) {
-			float rr = (4.8 + float(s) * 0.55) * sc;
-			float2 pt_q = px + u * rr;
-			float3 c = rgb_at0(pt_q);
-			if (tealness(c) > 0.30 || teal_soft(c) > 0.42) {
-				teal_hits += 1.0;
-				break;
-			}
-			if (own_ring(c) > 0.38 && !near_spike_yellow(pt_q)) {
-				found = rr;
-				// Verify it is a thin ring, not a solid coned bombsite fill!
-				float3 c_out = rgb_at0(px + u * (rr + 3.2 * sc));
-				if (own_ring(c_out) < 0.25 && is_site_coned(c_out) < 0.4)
-					thin_hits += 1.0;
-				break;
-			}
-		}
-		if (found > 0.0) {
-			hits += 1.0;
-			off += (found - 7.0 * sc) * u;
-			res += u;
-		}
-	}
-	if (teal_hits >= 2.0)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	bool at_center = length(px - centre) < 12.0 * sc;
-	float min_hits = at_center ? 4.5 : 7.5;
-	if (hits < min_hits || thin_hits < hits * 0.45)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float spread = length(res) / hits;
-	if (spread > (at_center ? 0.82 : 0.60))
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	float2 c_ref = px + clamp(1.5 * off / hits, -3.5 * sc, 3.5 * sc);
-
-	// 1. Strict pale-yellow directional arrow tip at radius 8.0..11.2 * sc (rejects site yellow!)
-	float2 tip = float2(0.0, 0.0);
-	float tip_w = 0.0;
-	// 2. Forward bright own-vision-cone centroid at radius 14..34 * sc (unmistakable +90 lift!)
-	float2 cone_v = float2(0.0, 0.0);
-	float cone_w = 0.0;
-	int _lim5 = (k > 0.0) ? (24) : (0);
-	for (int j = 0; j < _lim5; j++) {
-		float an = float(j) * (TAU / 24.0);
-		float2 u = float2(cos(an), sin(an));
-		float tw = 0.0;
-		for (int rj = 0; rj < 4; rj++) {
-			float rr = (8.0 + float(rj) * 1.0) * sc;
-			float2 pq = c_ref + u * rr;
-			float3 c = rgb_at0(pq);
-			if (own_ring(c) > 0.45 && is_site_coned(c) < 0.4 && !near_spike_yellow(pq))
-				tw += 1.0;
-		}
-		tip += u * tw;
-		tip_w += tw;
-
-		float cw = 0.0;
-		for (int cj = 0; cj < 4; cj++) {
-			float rr = (14.0 + float(cj) * 5.5) * sc;
-			float2 pq = c_ref + u * rr;
-			float3 c = rgb_at0(pq);
-			float v = lv(c);
-			if ((cone_grey(c) > 0.35 && v > 0.74 && v < 0.89) || (is_site_coned(c) > 0.5 && c.g > 0.82))
-				cw += 1.0;
-		}
-		cone_v += u * cw;
-		cone_w += cw;
-	}
-
-	float ang = -PI * 0.5;
-	if (tip_w > 0.8 && cone_w > 2.5) {
-		float2 td = normalize(tip);
-		float2 cd = normalize(cone_v);
-		// If cone and tip roughly agree, blend for rock-solid accuracy; else trust strong cone or tip
-		float2 comb = (dot(td, cd) > 0.35) ? (td * 1.6 + cd * 1.0) : (cone_w > 6.0 ? cd : td);
-		ang = atan2(comb.y, comb.x);
-	} else if (tip_w > 0.8) {
-		ang = atan2(tip.y, tip.x);
-	} else if (cone_w > 2.5) {
-		ang = atan2(cone_v.y, cone_v.x);
-	}
-	float score = hits / 16.0 - 0.15 * spread + (tip_w > 0.8 ? 0.25 : 0.0) + (cone_w > 2.5 ? 0.15 : 0.0) + (at_center ? 0.1 : 0.0);
-	return float4(c_ref.x, c_ref.y, ang, score);
-}
-
-// 16x16 max pool of 64x64 OwnCand
-float4 PSOwnCells(VertData v_in) : TARGET
-{
-	float2 ts = 1.0 / 64.0;
-	float2 base = (floor(v_in.uv * 16.0) * 4.0 + 0.5) * ts;
-	float4 best = float4(0.0, 0.0, 0.0, 0.0);
-	for (int j = 0; j < 4; j++) {
-		for (int i = 0; i < 4; i++) {
-			float4 c = own_cand.SampleLevel(pt, base + float2(float(i), float(j)) * ts, 0.0);
-			if (c.a > best.a)
-				best = c;
-		}
-	}
-	return best;
-}
-
-// 1x1 pick best own icon and temporally stabilize
-float4 PSOwnPick(VertData v_in) : TARGET
-{
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	float4 prev = own_prev.Sample(pt, float2(0.5, 0.5));
-	if (!(st.r > 0.5 || st.b > 0.0))
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	float4 best = float4(0.0, 0.0, 0.0, 0.0);
-	int _lim6 = (k > 0.0) ? (16) : (0);
-	for (int j = 0; j < _lim6; j++) {
-		for (int i = 0; i < 16; i++) {
-			float4 c = own_cells.SampleLevel(pt, (float2(float(i), float(j)) + 0.5) / 16.0, 0.0);
-			if (c.a > best.a)
-				best = c;
-		}
-	}
-	if (best.a > 0.45) {
-		if (prev.a > 0.4 && length(best.xy - prev.xy) < 28.0 * k) {
-			float2 pos = lerp(prev.xy, best.xy, 0.65);
-			float da = wrap_angle(best.z - prev.z);
-			float ang = wrap_angle(prev.z + da * 0.65);
-			return float4(pos, ang, min(1.0, max(prev.a, best.a)));
-		}
-		return float4(best.xy, best.z, saturate(best.a));
-	}
-	// Briefly hold previous own position if occluded for a few frames
-	if (prev.a > 0.1)
-		return float4(prev.xyz, max(0.0, prev.a - dt * 2.5));
-	return float4(0.0, 0.0, 0.0, 0.0);
-}
-
-bool own_protected(float2 px, float4 own)
-{
-	if (own.a < 0.35)
-		return false;
-	float sc = radius / 210.5;
-	float2 d = px - own.xy;
-	float r = length(d);
-	if (r < 7.8 * sc)
-		return true;
-	if (r < 13.5 * sc) {
-		float2 dir = float2(cos(own.z), sin(own.z));
-		float along = dot(d, dir);
-		float across = abs(d.x * (-dir.y) + d.y * dir.x);
-		if (along > 3.0 * sc && along < 13.5 * sc && across < (13.5 * sc - along) * 0.72 + 1.5 * sc)
-			if (own_ring_loose(rgb_at0(px)) > 0.5)
-				return true;
-	}
-	return r < 9.2 * sc && own_ring_loose(rgb_at0(px)) > 0.5;
-}
-
-bool spike(float2 px)
-{
-	float2 uv = (px - reg_origin) / reg_size;
-	if (small_near(uv, 1).b < 0.25)
-		return false;
-	bool near = own_yellow(rgb_at0(px)) > 0.5;
-	for (int i = 0; i < 16; i++) {
-		float an = float(i) * (TAU / 8.0);
-		float2 u = float2(cos(an), sin(an)) * (i < 8 ? 2.2 : 4.5) * k;
-		near = near || own_yellow(rgb_at0(px + u)) > 0.5;
-	}
-	if (!near)
-		return false;
-	int sides = 0;
-	for (int d = 0; d < 8; d++) {
-		float2 u = float2(cos(float(d) * (TAU / 8.0)), sin(float(d) * (TAU / 8.0))) * k;
-		if (own_yellow(rgb_at0(px + u)) > 0.5 || own_yellow(rgb_at0(px + u * 2.2)) > 0.5)
-			return true;
-		int _lim7 = (k > 0.0) ? (10) : (3);
-		for (int s = 3; s <= _lim7; s++) {
-			if (own_yellow(rgb_at0(px + u * float(s))) > 0.5) {
-				sides += 1;
-				break;
-			}
-		}
-	}
-	return sides >= 6;
-}
-
-// ---------------------------------------------------------------- teammate icon finder
-
-float4 PSCand(VertData v_in) : TARGET
+// The boundary colours spread inwards (inverse-distance weights): smooth, so made at 1/8 size.
+float4 PSFill(VertData v_in) : TARGET
 {
 	float2 px = reg_origin + v_in.uv * reg_size;
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	if (!(st.r > 0.5 || st.b > 0.0) || length(px - centre) > radius + 3.0 * k)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	if (small_near(v_in.uv, 1).r < 0.28)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	if (teal_soft(rgb_at0(px)) > TEAL_HIT)
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	float4 own = own_tex.Sample(pt, float2(0.5, 0.5));
-	float sc = radius / 210.5;
-	if (own.a > 0.4 && length(px - own.xy) < 5.5 * sc)
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	float stp = 0.5 * k;
-	float d[CAND_DIRS];
-	float thin[CAND_DIRS];
-	for (int i = 0; i < CAND_DIRS; i++) {
-		float an = (float(i) + 0.5) * (TAU / float(CAND_DIRS));
-		float2 u = float2(cos(an), sin(an)) * stp;
-		float prev = 0.0;
-		d[i] = -1.0;
-		thin[i] = 0.0;
-		for (int s = 1; s <= 64; s++) {
-			float3 cs = rgb_at0(px + u * float(s));
-			if (own_yellow(cs) > 0.5 || is_cyan_barrier(cs) > 0.15) {
-				d[i] = -2.0;
-				break;
-			}
-			float v = max(teal_soft(cs), max(tealness(cs), pale_teal(cs) * 0.85));
-			if (v > TEAL_HIT) {
-				d[i] = (float(s) - (v - TEAL_HIT) / max(v - prev, 1e-3)) * stp;
-				float3 cout = rgb_at0(px + u * (float(s) + 6.0));
-				thin[i] = max(teal_soft(cout), tealness(cout)) < 0.25 ? 1.0 : 0.0;
-				break;
-			}
-			prev = v;
-		}
-	}
-	float best_n = 0.0;
-	float best_d = 0.0;
-	for (int a = 0; a < CAND_DIRS; a++) {
-		if (d[a] <= 0.0)
-			continue;
-		float tol = 0.8 * k + 0.1 * d[a];
-		float n = 0.0;
-		float sum = 0.0;
-		for (int b = 0; b < CAND_DIRS; b++) {
-			if (d[b] > 0.0 && abs(d[b] - d[a]) <= tol) {
-				n += 1.0;
-				sum += d[b];
-			}
-		}
-		if (n > best_n) {
-			best_n = n;
-			best_d = sum / n;
-		}
-	}
-	float seen = 0.0;
-	for (int o = 0; o < CAND_DIRS; o++)
-		seen += d[o] > -1.5 ? 1.0 : 0.0;
-	float ricon = 6.5 * sc;
-	bool iconlike = abs(best_d - ricon) < 1.8 * k;
-	if (best_n < (iconlike ? max(0.26 * seen, 4.0) : max(0.53 * seen, 5.5)) || best_d < 2.5 * k)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float tol2 = 0.8 * k + 0.1 * best_d;
-	float n2 = 0.0;
-	float sum2 = 0.0;
-	float2 res = float2(0.0, 0.0);
-	for (int c2 = 0; c2 < CAND_DIRS; c2++) {
-		if (d[c2] > 0.0 && abs(d[c2] - best_d) <= tol2) {
-			float an = (float(c2) + 0.5) * (TAU / float(CAND_DIRS));
-			n2 += 1.0;
-			sum2 += d[c2];
-			res += float2(cos(an), sin(an));
-		}
-	}
-	float rho = sum2 / n2;
-	float nthin = 0.0;
-	for (int t2 = 0; t2 < CAND_DIRS; t2++)
-		nthin += (d[t2] > 0.0 && abs(d[t2] - best_d) <= tol2) ? thin[t2] : 0.0;
-	if (nthin < 0.6 * n2)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float2 off = float2(0.0, 0.0);
-	float var = 0.0;
-	for (int e = 0; e < CAND_DIRS; e++) {
-		if (d[e] > 0.0 && abs(d[e] - best_d) <= tol2) {
-			float an = (float(e) + 0.5) * (TAU / float(CAND_DIRS));
-			off += (d[e] - rho) * float2(cos(an), sin(an));
-			var += (d[e] - rho) * (d[e] - rho);
-		}
-	}
-	float spread = length(res) / n2;
-	if (spread > (iconlike ? 0.84 : 0.55))
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float2 delta = clamp(2.0 * off / n2, -2.0 * k, 2.0 * k);
-	float score = n2 / float(CAND_DIRS) - 0.05 * sqrt(var / n2) / k - 0.18 * spread;
-	return float4(px + delta - reg_origin, rho, max(score, 0.01));
-}
-
-float4 PSCells(VertData v_in) : TARGET
-{
-	float2 hs = 2.0 / reg_size;
-	float4 best = float4(0.0, 0.0, 0.0, 0.0);
-	for (int j = 0; j < 4; j++) {
-		for (int i = 0; i < 4; i++) {
-			float4 c = cand_tex.SampleLevel(pt, v_in.uv + (float2(float(i), float(j)) - 1.5) * hs, 0.0);
-			if (c.a > best.a)
-				best = c;
-		}
-	}
-	return best;
-}
-
-// ---------------------------------------------------------------- rigid map tracking (100% GPU, zero lag!)
-
-// 128x128 minimap silhouette feature map in q in [-1, 1]^2:
-// r = map_interior (floor + raised + cones + site), g = white exterior outline, b = site yellow, a = valid (non-icon)
-float4 PSFeat(VertData v_in) : TARGET
-{
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	float2 q = v_in.uv * 2.0 - 1.0;
-	if (!(st.r > 0.5) || length(q) > 0.94)
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	float2 px = centre + q * radius;
-	float2 ruv = (px - reg_origin) / reg_size;
-	float4 own = own_tex.Sample(pt, float2(0.5, 0.5));
-	float sc = radius / 210.5;
-	if (own.a > 0.35 && length(px - own.xy) < 12.0 * sc)
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	// Exclude detected teammate icon discs so moving teammates never bias alignment
-	float2 rq = px - reg_origin;
-	float2 cs = 8.0 / reg_size;
-	for (int cj = -2; cj <= 2; cj++) {
-		for (int ci = -2; ci <= 2; ci++) {
-			float4 ic = cells_tex.SampleLevel(pt, ruv + float2(float(ci), float(cj)) * cs, 0.0);
-			if (ic.a > 0.0 && length(rq - ic.xy) < ic.z * 1.7 + 4.0 * k)
-				return float4(0.0, 0.0, 0.0, 0.0);
-		}
-	}
-
-	float step_px = (2.0 * radius / 128.0) * 0.35;
-	float acc_in = 0.0;
-	float acc_ol = 0.0;
-	float acc_site = 0.0;
-	float acc_bad = 0.0;
-	for (int sy = -1; sy <= 1; sy++) {
-		for (int sx = -1; sx <= 1; sx++) {
-			float2 sp = px + float2(float(sx), float(sy)) * step_px;
-			float3 c = rgb_at0(sp);
-			float tl = max(tealness(c), own_yellow(c));
-			acc_bad = max(acc_bad, tl);
-			float mp = on_map_color(c);
-			float wl = is_white_line(c);
-			acc_in += max(mp, wl);
-			acc_ol += wl;
-			acc_site += max(is_site_clean(c), is_site_coned(c));
-		}
-	}
-	if (acc_bad > 0.35)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float inv9 = 1.0 / 9.0;
-	float mi = acc_in * inv9;
-	float ol = acc_ol * inv9;
-	// Only count outline where it touches map interior (reject bright game specular highlights outside map)
-	if (ol > 0.02 && mi < 0.05) {
-		float near_mp = 0.0;
-		for (int d = 0; d < 4; d++) {
-			float an = float(d) * (TAU / 4.0);
-			near_mp = max(near_mp, on_map_color(rgb_at0(px + float2(cos(an), sin(an)) * 3.5 * k)));
-		}
-		ol *= near_mp;
-	}
-	return float4(mi, saturate(ol * 2.0), acc_site * inv9, 1.0);
-}
-
-// 256x256 canonical atlas feature map from atlas_meta (768x768), crisp walls with smooth GN basin
-float4 PSAtlasFeat(VertData v_in) : TARGET
-{
-	float2 ts = 1.0 / 256.0;
-	float acc_m = 0.0;
-	float acc_ol = 0.0;
-	float acc_s = 0.0;
-	float acc_w = 0.0;
-	for (int j = -1; j <= 1; j++) {
-		for (int i = -1; i <= 1; i++) {
-			float w = (i == 0 && j == 0) ? 2.0 : 1.0;
-			float4 am = atlas_meta.SampleLevel(lin, v_in.uv + float2(float(i), float(j)) * ts * 0.75, 0.0);
-			float obs = am.r + am.g;
-			float conf = smoothstep(0.15, 0.8, obs);
-			float mp = am.r / max(obs, 1e-4);
-			acc_m += mp * conf * w;
-			acc_ol += am.b * conf * w;
-			acc_s += am.a * conf * w;
-			acc_w += conf * w;
-		}
-	}
-	if (acc_w < 1e-3)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	return float4(acc_m / acc_w, saturate((acc_ol / acc_w) * 2.0), acc_s / acc_w, saturate(acc_w / 10.0));
-}
-
-// 72x1 coarse 360-deg rotation search (every 5 deg) around previous pose
-float4 PSPoseCoarse(VertData v_in) : TARGET
-{
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	float4 prev = pose_prev.Sample(pt, float2(0.25, 0.5));
-	if (!(st.r > 0.5) || atlas_reset > 0.5 || prev.w < 0.01)
-		return float4(0.0, 0.0, 0.0, 1.0);
-
-	float idx = floor(v_in.uv.x * 72.0);
-	float th = wrap_angle(prev.x + idx * (TAU / 72.0));
-	float4 cand = float4(th, prev.y, prev.z, 1.0);
-
-	float dot_ca = 0.0;
-	float n_c = 0.0;
-	float n_a = 0.0;
-	float wsum = 0.0;
-	int _lim8 = (k > 0.0) ? (128) : (0);
-	for (int i = 0; i < _lim8; i++) {
-		float rr = 0.90 * sqrt((float(i) + 0.5) / 128.0);
-		float an = float(i) * 2.39996323;
-		float2 q = float2(cos(an), sin(an)) * rr;
-		float4 fc = feat_cur.SampleLevel(lin, q * 0.5 + 0.5, 0.0);
-		float2 auv = a_to_uv(q_to_a(q, cand));
-		if (!in_atlas_uv(auv))
-			continue;
-		float4 fa = atlas_feat.SampleLevel(lin, auv, 0.0);
-		float w = fc.a * fa.a;
-		if (w < 0.1)
-			continue;
-		float3 vc = fc.rgb * float3(1.0, 2.2, 1.6);
-		float3 va = fa.rgb * float3(1.0, 2.2, 1.6);
-		dot_ca += dot(vc, va) * w;
-		n_c += dot(vc, vc) * w;
-		n_a += dot(va, va) * w;
-		wsum += w;
-	}
-	float score = (wsum > 10.0 && n_c > 0.1 && n_a > 0.1) ? dot_ca / sqrt(n_c * n_a) : 0.0;
-	return float4(th, prev.y, prev.z, score);
-}
-
-// 2x1: pixel 0 = best coarse pose, pixel 1 = (prev_theta, prev_tx, prev_ty, bad_time)
-float4 PSPosePick(VertData v_in) : TARGET
-{
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	float4 prev0 = pose_prev.Sample(pt, float2(0.25, 0.5));
-	float4 prev1 = pose_prev.Sample(pt, float2(0.75, 0.5));
-	if (atlas_reset > 0.5 || prev0.w < 0.01) {
-		if (v_in.uv.x > 0.5)
-			return float4(0.0, 0.0, 0.0, 0.0);
-		return float4(0.0, 0.0, 0.0, 1.0);
-	}
-	// If minimap is momentarily obscured (Buy Menu / Tab / Esc), freeze pose without losing the atlas!
-	if (st.r < 0.5 || st.g > 0.01) {
-		if (v_in.uv.x > 0.5)
-			return prev1;
-		return float4(prev0.xyz, 0.45);
-	}
-	if (v_in.uv.x > 0.5)
-		return float4(prev0.x, prev0.y, prev0.z, prev1.w);
-
-	float4 stay = pose_coarse.Sample(pt, float2(0.5 / 72.0, 0.5));
-	float4 best = stay;
-	int _lim9 = (k > 0.0) ? (72) : (1);
-	for (int i = 1; i < _lim9; i++) {
-		float4 c = pose_coarse.SampleLevel(pt, float2((float(i) + 0.5) / 72.0, 0.5), 0.0);
-		if (c.w > best.w)
-			best = c;
-	}
-	// Prefer staying near previous angle unless another angle clearly wins (e.g. fast mouse flick)
-	if (best.w > stay.w + 0.04 && best.w > 0.55)
-		return best;
-	return stay;
-}
-
-// 48x16 Gauss-Newton normal-equation reduction (3 banks of 16x16 tiles, each 4x4 = 64x64 grid total)
-float4 PSGNReduce(VertData v_in) : TARGET
-{
-	float x = floor(v_in.uv.x * 48.0);
-	float y = floor(v_in.uv.y * 16.0);
-	int bank = int(floor(x / 16.0));
-	float tx_i = x - float(bank) * 16.0;
-	float4 pose = pose_tex.Sample(pt, float2(0.25, 0.5));
-
-	float h00 = 0.0, h01 = 0.0, h02 = 0.0, b0 = 0.0;
-	float h11 = 0.0, h12 = 0.0, h22 = 0.0, b1 = 0.0;
-	float b2 = 0.0, dot_ca = 0.0, n_c = 0.0, n_a = 0.0;
-
-	float step_uv = 1.5 / 256.0;
-	float step_a = step_uv * (2.0 * atlas_span);
-	float inv2h = 0.5 / step_a;
-	float3 cw = float3(1.0, 2.4, 1.6);
-
-	int _lim10 = (k > 0.0) ? (4) : (0);
-	for (int sy = 0; sy < _lim10; sy++) {
-		for (int sx = 0; sx < 4; sx++) {
-			float gx_i = (tx_i * 4.0 + float(sx) + 0.5) / 64.0;
-			float gy_i = (y * 4.0 + float(sy) + 0.5) / 64.0;
-			float2 q = (float2(gx_i, gy_i) * 2.0 - 1.0) * 0.92;
-			if (dot(q, q) > 0.85)
-				continue;
-			float4 fc = feat_cur.SampleLevel(lin, q * 0.5 + 0.5, 0.0);
-			if (fc.a < 0.25)
-				continue;
-			float2 rq = rot2(q, pose.x);
-			float2 a = rq + pose.yz;
-			float2 auv = a_to_uv(a);
-			if (!in_atlas_uv(auv))
-				continue;
-			float4 fa = atlas_feat.SampleLevel(lin, auv, 0.0);
-			float w = fc.a * fa.a;
-			if (w < 0.15)
-				continue;
-
-			float3 vc = fc.rgb * cw;
-			float3 va = fa.rgb * cw;
-			dot_ca += dot(vc, va) * w;
-			n_c += dot(vc, vc) * w;
-			n_a += dot(va, va) * w;
-
-			float3 fx1 = atlas_feat.SampleLevel(lin, auv + float2(step_uv, 0.0), 0.0).rgb * cw;
-			float3 fx0 = atlas_feat.SampleLevel(lin, auv - float2(step_uv, 0.0), 0.0).rgb * cw;
-			float3 fy1 = atlas_feat.SampleLevel(lin, auv + float2(0.0, step_uv), 0.0).rgb * cw;
-			float3 fy0 = atlas_feat.SampleLevel(lin, auv - float2(0.0, step_uv), 0.0).rgb * cw;
-			float3 gx = (fx1 - fx0) * inv2h;
-			float3 gy = (fy1 - fy0) * inv2h;
-			float2 da_dth = float2(-rq.y, rq.x);
-			float3 gth = gx * da_dth.x + gy * da_dth.y;
-			float3 r = vc - va;
-
-			h00 += dot(gx, gx) * w;
-			h01 += dot(gx, gy) * w;
-			h02 += dot(gx, gth) * w;
-			h11 += dot(gy, gy) * w;
-			h12 += dot(gy, gth) * w;
-			h22 += dot(gth, gth) * w;
-			b0 += dot(gx, r) * w;
-			b1 += dot(gy, r) * w;
-			b2 += dot(gth, r) * w;
-		}
-	}
-	if (bank == 0)
-		return float4(h00, h01, h02, b0);
-	if (bank == 1)
-		return float4(h11, h12, h22, b1);
-	return float4(b2, dot_ca, n_c, n_a);
-}
-
-// 2x1 Gauss-Newton 3x3 solver + quality/reset check
-float4 PSGNSolve(VertData v_in) : TARGET
-{
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	float4 cur = pose_tex.Sample(pt, float2(0.25, 0.5));
-	float4 p1 = pose_tex.Sample(pt, float2(0.75, 0.5));
-	if (atlas_reset > 0.5 || cur.w < 0.01) {
-		if (v_in.uv.x > 0.5)
-			return float4(0.0, 0.0, 0.0, 0.0);
-		return float4(0.0, 0.0, 0.0, 1.0);
-	}
-	// If minimap is momentarily hidden (Buy Menu / Tab / Esc), freeze pose & preserve atlas!
-	if (st.r < 0.5 || st.g > 0.01) {
-		if (v_in.uv.x > 0.5)
-			return p1;
-		return float4(cur.xyz, 0.45);
-	}
-
-	float4 s0 = float4(0.0, 0.0, 0.0, 0.0);
-	float4 s1 = float4(0.0, 0.0, 0.0, 0.0);
-	float4 s2 = float4(0.0, 0.0, 0.0, 0.0);
-	int _lim11 = (k > 0.0) ? (16) : (0);
-	for (int y = 0; y < _lim11; y++) {
-		for (int x = 0; x < 16; x++) {
-			float vy = (float(y) + 0.5) / 16.0;
-			s0 += gn_red.SampleLevel(pt, float2((float(x) + 0.5) / 48.0, vy), 0.0);
-			s1 += gn_red.SampleLevel(pt, float2((float(x + 16) + 0.5) / 48.0, vy), 0.0);
-			s2 += gn_red.SampleLevel(pt, float2((float(x + 32) + 0.5) / 48.0, vy), 0.0);
-		}
-	}
-
-	float dot_ca = s2.y;
-	float n_c = s2.z;
-	float n_a = s2.w;
-	// If current frame has almost no map features (e.g. bright flash / menu fade), hold previous pose without resetting!
-	if (n_a > 0.5 && n_c < 2.0) {
-		if (v_in.uv.x > 0.5)
-			return p1;
-		return float4(p1.xyz, 0.45);
-	}
-	float qual = (n_c > 0.5 && n_a > 0.5) ? saturate(dot_ca / sqrt(n_c * n_a)) : 0.0;
-
-	// Solve 3x3 symmetric linear system (H + lambda*I) * dp = b
-	float lam = 0.02 * (s0.x + s1.x + s1.z) + 1e-2;
-	float a00 = s0.x + lam, a01 = s0.y,       a02 = s0.z;
-	float a11 = s1.x + lam, a12 = s1.y,       a22 = s1.z + lam;
-	float b0 = s0.w,        b1 = s1.w,        b2 = s2.x;
-
-	float c00 = a11 * a22 - a12 * a12;
-	float c01 = -(a01 * a22 - a12 * a02);
-	float c02 = a01 * a12 - a11 * a02;
-	float c11 = a00 * a22 - a02 * a02;
-	float c12 = -(a00 * a12 - a01 * a02);
-	float c22 = a00 * a11 - a01 * a01;
-	float det = a00 * c00 + a01 * c01 + a02 * c02;
-
-	bool is_final = gn_step > 1.5;
-	float damp = is_final ? (gn_step - 2.0) : gn_step;
-
-	float3 dp = float3(0.0, 0.0, 0.0);
-	if (abs(det) > 1e-6 && n_a > 0.5 && st.r > 0.5) {
-		dp.x = (c00 * b0 + c01 * b1 + c02 * b2) / det;
-		dp.y = (c01 * b0 + c11 * b1 + c12 * b2) / det;
-		dp.z = (c02 * b0 + c12 * b1 + c22 * b2) / det;
-		dp = clamp(dp * damp, float3(-0.12, -0.12, -0.18), float3(0.12, 0.12, 0.18));
-	}
-
-	float th = wrap_angle(cur.x + dp.z);
-	float2 tt = clamp(cur.yz + dp.xy, -atlas_span * 0.78, atlas_span * 0.78);
-
-	float bad_t = p1.w;
-	if (is_final && st.r > 0.5) {
-		if (n_a > 0.5 && qual < 0.58)
-			bad_t += dt;
-		else if (qual >= 0.64)
-			bad_t = max(0.0, bad_t - dt * 2.0);
-	}
-	// If atlas genuinely doesn't match for >1.25s (new map or zoom changed), signal reset (quality=0)
-	if (bad_t > 1.25) {
-		if (v_in.uv.x > 0.5)
-			return float4(0.0, 0.0, 0.0, 0.0);
-		return float4(0.0, 0.0, 0.0, 0.0);
-	}
-	if (v_in.uv.x > 0.5)
-		return float4(p1.xyz, bad_t);
-	// On very first frames while atlas is still empty (n_a <= 0.5), stay at identity with quality 1
-	float out_q = (n_a <= 0.5) ? 1.0 : qual;
-	return float4(th, tt.x, tt.y, out_q);
-}
-
-// ---------------------------------------------------------------- motion-compensated teammate mask
-
-float mate_mask(float2 px, float4 own)
-{
-	float2 uv = (px - reg_origin) / reg_size;
-	if (spike(px))
-		return 1.0;
-	if (small_near(uv, 1).r < 0.28)
-		return 0.0;
-	bool inside = length(px - centre) < radius - 2.0 * k;
-
-	float te = 0.0;
-	float ts = 0.0;
-	for (int i = 0; i < 17; i++) {
-		float an = float(i) * (TAU / 8.0);
-		float rr = i < 8 ? 1.5 : 3.0;
-		float3 c = rgb_at0(px + (i < 16 ? float2(cos(an), sin(an)) * rr * k : float2(0.0, 0.0)));
-		te = max(te, tealness(c));
-		float bar_suppress = 1.0 - smoothstep(0.25, 0.45, is_cyan_barrier(c));
-		ts = max(ts, max(teal_soft(c) * bar_suppress, pale_teal(c) * bar_suppress));
-	}
-	float raw_z = inside ? smoothstep(0.24, 0.52, te) : 0.0;
-	float arrow = inside ? smoothstep(0.18, 0.42, ts) : 0.0;
-
-	if (own_protected(px, own)) {
-		float3 c0 = rgb_at0(px);
-		return smoothstep(0.25, 0.45, max(tealness(c0), teal_soft(c0)));
-	}
-
-	float2 q = px - reg_origin;
-	float2 cs = 8.0 / reg_size;
-	float z = 0.0;
-	float near_icon = 0.0;
-	for (int j = -6; j <= 6; j++) {
-		for (int i2 = -6; i2 <= 6; i2++) {
-			float4 ic = cells_tex.SampleLevel(pt, uv + float2(float(i2), float(j)) * cs, 0.0);
-			if (ic.a > 0.0) {
-				float dd = length(q - ic.xy);
-				// Tight disc covering portrait + teal ring + 1.4px soft outer fringe (cuts hole area nearly in half)
-				float ro = ic.z * 1.24 + 1.4 * k;
-				z = max(z, 1.0 - smoothstep(ro, ro + 1.0 * k, dd));
-				if (dd < ic.z * 1.72 + 2.0 * k) {
-					z = max(z, max(raw_z, arrow));
-					near_icon = 1.0;
-				}
-			}
-		}
-	}
-	// Standalone teal pixels (no detected icon circle): only mask when actually near map geometry
-	// AND not proved far outside the map by the locked atlas (rejects teal 3D scenery outside the map!)
-	if (raw_z > z && near_icon < 0.5) {
-		bool far_outside = false;
-		float4 pose = pose_tex.Sample(pt, float2(0.25, 0.5));
-		if (pose.w > 0.72) {
-			float max_mp = 0.0;
-			float min_obs = 1e9;
-			for (int ai = 0; ai < 5; ai++) {
-				float2 off_p = ai == 0 ? float2(0.0, 0.0) : float2(ai == 1 ? 16.0 : (ai == 2 ? -16.0 : 0.0), ai == 3 ? 16.0 : (ai == 4 ? -16.0 : 0.0)) * k;
-				float2 auv = a_to_uv(q_to_a((px + off_p - centre) / radius, pose));
-				if (in_atlas_uv(auv)) {
-					float4 am = atlas_meta.SampleLevel(lin, auv, 0.0);
-					float obs = am.r + am.g;
-					min_obs = min(min_obs, obs);
-					if (obs > 0.5)
-						max_mp = max(max_mp, am.r / obs);
-				} else {
-					min_obs = 0.0;
-				}
-			}
-			far_outside = (min_obs > 1.2 && max_mp < 0.08);
-		}
-		if (!far_outside) {
-			float near_mp = 0.0;
-			for (int m = 0; m < 8; m++) {
-				float an = float(m) * (TAU / 8.0);
-				float3 nc = rgb_at0(px + float2(cos(an), sin(an)) * 6.5 * k);
-				near_mp = max(near_mp, on_map_color(nc));
-			}
-			if (near_mp > 0.45)
-				z = max(z, raw_z);
-		}
-	}
-	// Catch pale/white arrow tip right next to a detected icon when arrow pixel is washed out
-	if (near_icon > 0.5 && z < 0.5 && inside) {
-		float3 c0 = rgb_at0(px);
-		if (ts > 0.12 && on_map_clean(c0) < 0.3 && lv(c0) > 0.55)
-			z = max(z, smoothstep(0.12, 0.25, ts));
-	}
-	return z;
-}
-
-float4 PSMask(VertData v_in) : TARGET
-{
-	float2 px = reg_origin + v_in.uv * reg_size;
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	float4 own = own_tex.Sample(pt, float2(0.5, 0.5));
-	float z = 0.0;
-	if ((st.r > 0.5 || st.b > 0.0) && length(px - centre) < radius + 14.0 * k)
-		z = mate_mask(px, own);
-
-	// Motion-compensated lookup into mask_prev using current & previous rigid pose
-	float peak = 0.0;
-	float age = MATE_SPAN;
-	if (mask_valid > 0.5) {
-		float4 p_cur = pose_tex.Sample(pt, float2(0.25, 0.5));
-		float4 p_prv = pose_tex.Sample(pt, float2(0.75, 0.5));
-		float2 px_prev = px;
-		if (p_cur.w > 0.72) {
-			float2 q_cur = (px - centre) / radius;
-			float2 q_prv = a_to_q(q_to_a(q_cur, p_cur), float4(p_prv.xyz, 1.0));
-			px_prev = centre + q_prv * radius;
-		}
-		float2 qm = (px_prev - mask_origin) / mask_size;
-		if (qm.x >= 0.0 && qm.y >= 0.0 && qm.x <= 1.0 && qm.y <= 1.0) {
-			float4 m = mask_prev.Sample(lin, qm);
-			peak = m.r;
-			age = m.g * MATE_SPAN;
-		}
-	}
-	age += dt;
-	float held = peak * (1.0 - smoothstep(MATE_HOLD, MATE_SPAN, age));
-	// Only hold where teammate teal or spike yellow is still close (prevents trails!)
-	if (held > 0.02) {
-		float4 sm = small_near(v_in.uv, 1);
-		float near_t = 0.0;
-		if (sm.r > 0.2) {
-			int _lim12 = (k > 0.0) ? (24) : (0);
-			for (int i = 0; i < _lim12; i++) {
-				float an = float(i) * (TAU / 12.0) + float(i / 12) * 0.26;
-				float rr = (i < 12 ? 3.5 : 7.0) * k;
-				float3 c = rgb_at0(px + float2(cos(an), sin(an)) * rr);
-				near_t = max(near_t, max(tealness(c), teal_soft(c)));
-			}
-		}
-		held *= max(smoothstep(0.2, 0.4, near_t) * smoothstep(0.2, 0.4, sm.r), smoothstep(0.3, 0.5, sm.b));
-	}
-	if (z >= held) {
-		peak = z;
-		age = 0.0;
-	}
-	if (own_protected(px, own))
-		held = min(held, z);
-	return float4(peak, saturate(age / MATE_SPAN), max(z, held), 1.0);
-}
-
-// ---------------------------------------------------------------- cone detection (atlas-aware + robust cold enclosure!)
-
-// Cold-start polygon enclosure test: 12 rays up to 92px; never aborts on neutral map/cone/shadow grays
-// so wide cones and corridor falloffs never drop out into patchy blotches.
-float cold_inside_map(float2 px)
-{
-	float hits = 0.0;
-	float map_hits = 0.0;
-	int _lim13 = (k > 0.0) ? (12) : (0);
-	for (int d = 0; d < _lim13; d++) {
-		float an = (float(d) + 0.5) * (TAU / 12.0);
-		float2 u = float2(cos(an), sin(an)) * k;
-		float found = 0.0;
-		float found_mp = 0.0;
-		float dist = 0.0;
-		bool still_cone = false;
-		int _lim14 = (k > 0.0) ? (42) : (0);
-		for (int s = 0; s < _lim14; s++) {
-			dist += (s < 14) ? 1.15 : (s < 28 ? 1.9 : 3.2);
-			float2 q = px + u * dist;
-			if (length(q - centre) > radius - 2.0 * k)
-				break;
-			float3 c = rgb_at0(q);
-			float v = lv(c);
-			float ch = chroma(c);
-			if (is_floor_clean(c) > 0.42 || is_site_clean(c) > 0.42 || tealness(c) > 0.35
-			 || own_ring(c) > 0.45 || is_cyan_barrier(c) > 0.45 || enemy_red(c) > 0.45) {
-				found = 1.0;
-				found_mp = 1.0;
-				still_cone = false;
-				break;
-			}
-			// Thin 1-2px white exterior border (3px beyond must NOT still be solid white!)
-			if (is_white_line(c) > 0.45 && is_white_line(rgb_at0(q + u * 3.0)) < 0.45) {
-				found = 1.0;
-				still_cone = false;
-				break;
-			}
-			// Still inside neutral map floor/ledge/cone gray or coned site: keep marching!
-			if ((ch < 0.048 && v > 0.38 && v < 0.91) || is_site_coned(c) > 0.25) {
-				still_cone = true;
-				continue;
-			}
-			// Hit non-map chromatic/dark background without crossing a thin white outline first
-			still_cone = false;
-			break;
-		}
-		if (found < 0.5 && still_cone)
-			found = 0.80;
-		hits += found;
-		map_hits += found_mp;
-	}
-	return smoothstep(6.5, 9.0, hits) * smoothstep(0.5, 1.5, map_hits + step(8.5, hits));
-}
-
-// Geometric check: is px inside YOUR OWN forward vision wedge from own_pos along own_angle?
-float in_own_wedge(float2 px, float4 own, float4 pose, bool has_atlas)
-{
-	if (own.a < 0.35)
-		return 0.0;
-	float2 v = px - own.xy;
-	float dist = length(v);
-	float sc = radius / 210.5;
-	if (dist < 15.0 * sc)
-		return 1.0;
-	if (dist > 155.0 * sc)
-		return 0.0;
-	float2 dir = float2(cos(own.z), sin(own.z));
-	float cos_a = dot(v / dist, dir);
-	// Valorant horizontal FOV = 103 deg -> half-angle = 51.5 deg (cos ~ 0.62).
-	float ang_w = smoothstep(0.50, 0.62, cos_a);
-	if (ang_w <= 0.0)
-		return 0.0;
-	// Line-of-sight check from outside own icon/pointer (16.5*sc) to px.
-	// Require 2 consecutive exterior-void hits (or confident atlas void) so 1px boxes/letters/ramps never hatch the cone!
-	float start_d = 16.5 * sc;
-	if (dist <= start_d + 2.0 * sc)
-		return ang_w;
-	float2 ray_u = v / dist;
-	int void_run = 0;
-	int _lim15 = (k > 0.0) ? (16) : (1);
-	for (int s = 1; s <= _lim15; s++) {
-		float f = float(s) / 17.0;
-		float2 sp = own.xy + ray_u * lerp(start_d, dist - 1.5 * k, f);
-		bool is_void = false;
-		if (has_atlas) {
-			float2 auv = a_to_uv(q_to_a((sp - centre) / radius, pose));
-			if (in_atlas_uv(auv)) {
-				float4 am = atlas_meta.SampleLevel(lin, auv, 0.0);
-				if (am.r + am.g > 1.5 && am.r / (am.r + am.g) < 0.18)
-					is_void = true;
-			}
-		}
-		if (!is_void) {
-			float3 c = rgb_at0(sp);
-			float mp = max(on_map_color(c), max(is_white_line(c), max(tealness(c), own_ring_loose(c))));
-			// Exterior 3D game world: clearly off-map AND not a neutral gray/dark interior crate or bombsite letter
-			if (mp < 0.18 && chroma(c) > 0.055)
-				is_void = true;
-		}
-		if (is_void) {
-			void_run++;
-			if (void_run >= 2)
-				return 0.0;
-		} else {
-			void_run = 0;
-		}
-	}
-	return ang_w;
-}
-
-// Full-size cone mask: r = cone_strength, g = is_site_cone, b = is_own_cone, a = is_on_map
-float4 PSConeMask(VertData v_in) : TARGET
-{
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	float2 px = reg_origin + v_in.uv * reg_size;
-	if (!(st.r > 0.5 || st.b > 0.0) || length(px - centre) >= radius - 2.0 * k)
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	float3 c = rgb_pt(px);
-	float v = lv(c);
-	float ch = chroma(c);
-	float4 pose = pose_tex.Sample(pt, float2(0.25, 0.5));
-	bool has_atlas = pose.w > 0.72;
-
-	float atlas_is_map = -1.0;
-	float atlas_ol = 0.0;
-	float atlas_site = 0.0;
-	if (has_atlas) {
-		float2 auv = a_to_uv(q_to_a((px - centre) / radius, pose));
-		if (in_atlas_uv(auv)) {
-			float4 am = atlas_meta.SampleLevel(lin, auv, 0.0);
-			float obs = am.r + am.g;
-			if (obs > 0.6) {
-				atlas_is_map = am.r / obs;
-				atlas_ol = am.b;
-				atlas_site = am.a;
-			}
-		}
-	}
-
-	float site_cand = is_site_coned(c);
-	// Protect crisp white map outlines (atlas-confirmed OR bright white > 0.885), but allow bright coned bombsites
-	if (atlas_ol > 0.45 || (v > 0.885 && site_cand < 0.3))
-		return float4(0.0, 0.0, 0.0, atlas_is_map >= 0.0 ? atlas_is_map : on_map_color(c));
-
-	// Noise-tolerant neutrality check (handles video compression & subtle AA chroma without speckling)
-	float c_grey = 1.0 - smoothstep(0.025, 0.048, ch);
-
-	// Gray cone body: single cone (~0.706), raised-floor cone (~0.79), and overlapping cones (~0.75..0.86)
-	float cg = c_grey * smoothstep(0.565, 0.615, v) * (1.0 - smoothstep(0.875, 0.905, v));
-	// Feathered/antialiased edge of a gray cone (0.475..0.615 within 3.5px of a confirmed cone body)
-	float cg_edge = 0.0;
-	if (cg < 0.85 && c_grey > 0.35 && v > 0.475 && v < 0.62) {
-		float nb_cone = 0.0;
-		for (int i = 0; i < 16; i++) {
-			float an = float(i) * (TAU / 8.0);
-			float rr = (i < 8 ? 2.0 : 3.6) * k;
-			float3 nc = rgb_at0(px + float2(cos(an), sin(an)) * rr);
-			float nv = lv(nc);
-			float ncg = (1.0 - smoothstep(0.025, 0.048, chroma(nc))) * smoothstep(0.625, 0.665, nv) * (1.0 - smoothstep(0.875, 0.905, nv));
-			nb_cone = max(nb_cone, ncg);
-		}
-		cg_edge = nb_cone * smoothstep(0.475, 0.515, v);
-	}
-	float gray_cand = max(cg, cg_edge);
-
-	// Soft edge of site cone
-	if (site_cand < 0.85 && abs(c.g - c.r) < 0.042 && c.g - c.b > 0.05 && c.g > 0.605 && c.g < 0.69) {
-		float nb_sc = 0.0;
-		for (int i = 0; i < 16; i++) {
-			float an = float(i) * (TAU / 8.0);
-			float rr = (i < 8 ? 2.0 : 3.6) * k;
-			nb_sc = max(nb_sc, is_site_coned(rgb_at0(px + float2(cos(an), sin(an)) * rr)));
-		}
-		site_cand = max(site_cand, nb_sc * smoothstep(0.605, 0.64, c.g));
-	}
-
-	float raw_cone = max(gray_cand, site_cand);
-	float is_map = atlas_is_map >= 0.0 ? atlas_is_map : on_map_color(c);
-	if (raw_cone <= 0.02)
-		return float4(0.0, 0.0, 0.0, is_map);
-
-	// Verify pixel is strictly inside the map: prefer locked atlas, else 12-ray cold enclosure
-	float map_gate = (atlas_is_map >= 0.0) ? smoothstep(0.35, 0.65, atlas_is_map) : cold_inside_map(px);
-	float cone_str = raw_cone * map_gate;
-	if (cone_str <= 0.02)
-		return float4(0.0, 0.0, 0.0, is_map);
-
-	// Is this YOUR OWN vision cone?
-	float4 own = own_tex.Sample(pt, float2(0.5, 0.5));
-	float is_own = 0.0;
-	if (keep_own) {
-		is_own = in_own_wedge(px, own, pose, has_atlas);
-		// Fallback if own icon wasn't detected (e.g. spectating or occluded): +90 bright cone over floor
-		if (own.a < 0.35 && v > 0.79 && v < 0.88 && cg > 0.5)
-			is_own = 0.5;
-	}
-	float is_site = (site_cand > gray_cand || atlas_site > 0.4) ? 1.0 : 0.0;
-	return float4(cone_str, is_site, is_own, max(is_map, map_gate));
-}
-
-// ---------------------------------------------------------------- canonical clean map atlas updates
-
-// 768x768: RGB = clean un-coned map color, A = clean_conf (0..1)
-float4 PSAtlasColUpdate(VertData v_in) : TARGET
-{
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	float4 pose = pose_tex.Sample(pt, float2(0.25, 0.5));
-	float4 pose_p = pose_tex.Sample(pt, float2(0.75, 0.5));
-	bool reset = (atlas_reset > 0.5 || pose.w < 0.01);
-	float4 prev = reset ? float4(FLOOR_GREY, 0.0) : atlas_col.Sample(pt, v_in.uv);
-	if (!(st.r > 0.5))
-		return prev;
-	// Never smear crisp 1px walls during fast mouse flicks or low-confidence tracking frames!
-	if (!reset) {
-		float d_ang = abs(wrap_angle(pose.x - pose_p.x));
-		float d_tr = length(pose.yz - pose_p.yz);
-		if (pose.w < 0.80 || d_ang > 0.06 || d_tr > 0.04)
-			return prev;
-	}
-
-	float2 a = uv_to_a(v_in.uv);
-	float2 q = a_to_q(a, pose);
-	if (length(q) > 0.93)
-		return prev;
-
-	float2 px = centre + q * radius;
-	float2 ruv = (px - reg_origin) / reg_size;
-	if (ruv.x < 0.01 || ruv.y < 0.01 || ruv.x > 0.99 || ruv.y > 0.99)
-		return prev;
-
-	float4 own = own_tex.Sample(pt, float2(0.5, 0.5));
-	float sc = radius / 210.5;
-	if (own.a > 0.35 && length(px - own.xy) < 15.0 * sc)
-		return prev;
-
-	// Never write masked teammate/spike pixels, coned pixels, or their 2.5px border fringes into clean atlas!
-	float2 d2 = (2.5 * k) / reg_size;
-	float m = mask_tex.SampleLevel(lin, ruv, 0.0).b;
-	float cn = cone_tex.SampleLevel(lin, ruv, 0.0).r;
-	m = max(m, max(mask_tex.SampleLevel(lin, ruv + float2(d2.x, 0.0), 0.0).b, mask_tex.SampleLevel(lin, ruv - float2(d2.x, 0.0), 0.0).b));
-	m = max(m, max(mask_tex.SampleLevel(lin, ruv + float2(0.0, d2.y), 0.0).b, mask_tex.SampleLevel(lin, ruv - float2(0.0, d2.y), 0.0).b));
-	cn = max(cn, max(cone_tex.SampleLevel(lin, ruv + float2(d2.x, 0.0), 0.0).r, cone_tex.SampleLevel(lin, ruv - float2(d2.x, 0.0), 0.0).r));
-	cn = max(cn, max(cone_tex.SampleLevel(lin, ruv + float2(0.0, d2.y), 0.0).r, cone_tex.SampleLevel(lin, ruv - float2(0.0, d2.y), 0.0).r));
-	if (m > 0.04 || cn > 0.04)
-		return prev;
-
-	float3 raw = rgb_at0(px);
-	float v = lv(raw);
-	// Reject enemy red icons, teal remnants, spike yellow, and any unflagged bright cone grays
-	if (enemy_red(raw) > 0.3 || tealness(raw) > 0.2 || teal_soft(raw) > 0.25 || own_yellow(raw) > 0.3)
-		return prev;
-	if ((chroma(raw) < 0.048 && v > 0.59 && v < 0.87) || is_site_coned(raw) > 0.25)
-		return prev;
-
-	// Check if this pixel is clean static map (floor, raised floor, site, white outline, buy barrier)
-	float clean_mp = on_map_clean(raw);
-	// Also accept dark letter A/B inside a bombsite (surrounded by site yellow!)
-	if (clean_mp < 0.4) {
-		float nb_site = 0.0;
-		for (int i = 0; i < 4; i++) {
-			float an = float(i) * (TAU / 4.0);
-			nb_site += is_site_clean(rgb_at0(px + float2(cos(an), sin(an)) * 4.0 * k));
-		}
-		if (nb_site > 2.2)
-			clean_mp = 1.0;
-	}
-	if (clean_mp < 0.45)
-		return prev;
-
-	// White outline: only accept if adjacent to floor/site (reject bright 3D background!)
-	if (is_white_line(raw) > 0.5 && is_floor_clean(raw) < 0.3) {
-		float nb_fl = 0.0;
-		for (int i = 0; i < 8; i++) {
-			float an = float(i) * (TAU / 8.0);
-			float3 nc = rgb_at0(px + float2(cos(an), sin(an)) * 2.5 * k);
-			nb_fl = max(nb_fl, max(is_floor_clean(nc), is_site_clean(nc)));
-		}
-		if (nb_fl < 0.4)
-			return prev;
-	}
-
-	if (prev.a < 0.05)
-		return float4(raw, 0.45);
-
-	// Fast adaptation if a buy barrier disappears/changes, smooth EMA otherwise to average away video noise
-	float diff = length(raw - prev.rgb);
-	float alpha = diff > 0.14 ? 0.18 : 0.08;
-	return float4(lerp(prev.rgb, raw, alpha), min(1.0, prev.a + 0.15));
-}
-
-// 768x768: R = map_votes, G = bg_votes, B = outline_ema, A = site_ema
-float4 PSAtlasMetaUpdate(VertData v_in) : TARGET
-{
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	float4 pose = pose_tex.Sample(pt, float2(0.25, 0.5));
-	float4 pose_p = pose_tex.Sample(pt, float2(0.75, 0.5));
-	bool reset = (atlas_reset > 0.5 || pose.w < 0.01);
-	float4 prev = reset ? float4(0.0, 0.0, 0.0, 0.0) : atlas_meta.Sample(pt, v_in.uv);
-	if (!(st.r > 0.5))
-		return prev;
-	if (!reset) {
-		float d_ang = abs(wrap_angle(pose.x - pose_p.x));
-		float d_tr = length(pose.yz - pose_p.yz);
-		if (pose.w < 0.78 || d_ang > 0.08 || d_tr > 0.05)
-			return prev;
-	}
-
-	float2 a = uv_to_a(v_in.uv);
-	float2 q = a_to_q(a, pose);
-	if (length(q) > 0.985)
-		return prev;
-
-	float2 px = centre + q * radius;
-	float2 ruv = (px - reg_origin) / reg_size;
-	if (ruv.x < 0.01 || ruv.y < 0.01 || ruv.x > 0.99 || ruv.y > 0.99)
-		return prev;
-
-	float4 own = own_tex.Sample(pt, float2(0.5, 0.5));
-	float sc = radius / 210.5;
-	if (own.a > 0.35 && length(px - own.xy) < 15.0 * sc)
-		return prev;
-
-	float2 md = (5.5 * k) / reg_size;
-	float m = mask_tex.SampleLevel(lin, ruv, 0.0).b;
-	m = max(m, max(mask_tex.SampleLevel(lin, ruv + float2(md.x, 0.0), 0.0).b, mask_tex.SampleLevel(lin, ruv - float2(md.x, 0.0), 0.0).b));
-	m = max(m, max(mask_tex.SampleLevel(lin, ruv + float2(0.0, md.y), 0.0).b, mask_tex.SampleLevel(lin, ruv - float2(0.0, md.y), 0.0).b));
-	if (m > 0.03)
-		return prev;
-
-	float3 raw = rgb_at0(px);
-	if (enemy_red(raw) > 0.3 || tealness(raw) > 0.2 || own_yellow(raw) > 0.3)
-		return prev;
-
-	float4 cn = cone_tex.SampleLevel(lin, ruv, 0.0);
-	// Never vote background on ambiguous bright-gray / coned-site pixels if cone wasn't confirmed
-	float v = lv(raw);
-	if (cn.r < 0.5 && ((chroma(raw) < 0.048 && v > 0.58 && v < 0.90) || is_site_coned(raw) > 0.30))
-		return prev;
-
-	float wl = is_white_line(raw);
-	if (wl > 0.5) {
-		float nb_fl = 0.0;
-		for (int i = 0; i < 8; i++) {
-			float an = float(i) * (TAU / 8.0);
-			float3 nc = rgb_at0(px + float2(cos(an), sin(an)) * 2.5 * k);
-			nb_fl = max(nb_fl, on_map_color(nc));
-		}
-		wl *= nb_fl;
-	}
-	float is_mp = max(max(is_floor_clean(raw), is_site_clean(raw)), max(wl, max(is_cyan_barrier(raw), cn.r)));
-	// Dark A/B letter, crate, or interior detail surrounded by map is ALSO map (not background!)
-	if (is_mp < 0.4) {
-		float nb_mp = 0.0;
-		float nb_icon = 0.0;
-		for (int i = 0; i < 8; i++) {
-			float an = float(i) * (TAU / 8.0);
-			float2 dvec = float2(cos(an), sin(an));
-			float3 nc1 = rgb_at0(px + dvec * 4.5 * k);
-			float3 nc2 = rgb_at0(px + dvec * 9.5 * k);
-			nb_mp += step(0.45, max(on_map_clean(nc1), on_map_color(nc1)));
-			nb_icon = max(nb_icon, max(tealness(nc1), tealness(nc2)));
-			nb_icon = max(nb_icon, max(own_yellow(nc1), own_yellow(nc2)));
-		}
-		// Never cast a background vote near any teammate cyan ring or own yellow icon (blocks portrait-face poisoning!)
-		if (nb_icon > 0.20)
-			return prev;
-		if (nb_mp >= 4.5)
-			is_mp = 1.0;
-	}
-
-	float mv = prev.r * 0.982 + (is_mp > 0.5 ? 1.5 : 0.0);
-	float bv = prev.g * 0.982 + (is_mp <= 0.5 ? 0.8 : 0.0);
-	float ol_ema = lerp(prev.b, wl, (prev.r + prev.g) < 0.5 ? 1.0 : 0.12);
-	float st_ema = lerp(prev.a, max(is_site_clean(raw), is_site_coned(raw)), (prev.r + prev.g) < 0.5 ? 1.0 : 0.12);
-	return float4(mv, bv, ol_ema, st_ema);
-}
-
-// ---------------------------------------------------------------- Clean pass (crisp cone removal + hole mask)
-
-float4 PSClean(VertData v_in) : TARGET
-{
-	float2 px = reg_origin + v_in.uv * reg_size;
-	float3 col = rgb_pt(px);
-	float z = 0.0;
-	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
-	float rr = length(px - centre);
-	if ((st.r > 0.5 || st.b > 0.0) && rr < radius + 14.0 * k) {
-		float4 own = own_tex.Sample(pt, float2(0.5, 0.5));
-		float4 pose = pose_tex.Sample(pt, float2(0.25, 0.5));
-		float4 cn = cone_tex.Sample(pt, v_in.uv);
-		float cn_r = cn.r;
-		float cn_site = cn.g;
-		float cn_own = cn.b;
-
-		// 3x3 morphological closing on cone mask: eliminates single-pixel speckles inside cones
-		if (s_cones > 0.0 && rr < radius - 2.0 * k && cn_r < 0.85) {
-			float v0 = lv(col);
-			if (chroma(col) < 0.048 && v0 > 0.49 && v0 < 0.885) {
-				float2 d1 = (1.5 * k) / reg_size;
-				float hits_c = 0.0;
-				float own_max = cn_own;
-				float site_max = cn_site;
-				for (int dy = -1; dy <= 1; dy++) {
-					for (int dx = -1; dx <= 1; dx++) {
-						if (dx == 0 && dy == 0)
-							continue;
-						float4 nb = cone_tex.SampleLevel(pt, v_in.uv + float2(float(dx), float(dy)) * d1, 0.0);
-						if (nb.r > 0.45) {
-							hits_c += 1.0;
-							own_max = max(own_max, nb.b);
-							site_max = max(site_max, nb.g);
-						}
-					}
-				}
-				if (hits_c >= 4.0) {
-					cn_r = 1.0;
-					cn_own = own_max;
-					cn_site = site_max;
-				}
-			}
-		}
-
-		// 1. Remove vision cones: restore exact atlas pixel when known, else crisp uniform floor/site un-lift
-		//    (eliminates overlapping-cone 125-145 blotches AND feathered-edge muddiness!)
-		if (s_cones > 0.0 && rr < radius - 2.0 * k && cn_r > 0.01) {
-			float keep_w = keep_own ? cn_own : 0.0;
-			float remove_w = cn_r * (1.0 - keep_w) * s_cones;
-			if (remove_w > 0.01) {
-				float3 unlift = FLOOR_GREY;
-				if (cn_site > 0.5) {
-					// Clean bombsite yellow: remove full cone lift (even for overlapping cones > +0.247)
-					float dl = clamp(col.g - 0.598, 0.0, 0.40);
-					unlift = saturate(col - dl);
-				} else {
-					// Clean walkable floor: snap uniformly to FLOOR_GREY so single, overlapping, and
-					// feathered cone pixels leave zero mottled patches on cold start.
-					unlift = FLOOR_GREY;
-				}
-				// Prefer exact clean pixel from Rigid Map Atlas when available (restores raised floors, ledges, letters!)
-				if (pose.w > 0.72) {
-					float2 auv = a_to_uv(q_to_a((px - centre) / radius, pose));
-					if (in_atlas_uv(auv)) {
-						float4 ac = atlas_col.SampleLevel(lin, auv, 0.0);
-						unlift = lerp(unlift, ac.rgb, smoothstep(0.25, 0.75, ac.a));
-					}
-				}
-				col = lerp(col, unlift, remove_w);
-			}
-		}
-
-		// 2. Teammate mask + stacked-teammate / interior-portrait closure (prevents unmasked portrait centers)
-		if (s_mates > 0.0 && mask_valid > 0.5) {
-			z = mask_tex.Sample(pt, v_in.uv).b;
-			if (z < 0.5 && !own_protected(px, own)) {
-				float zc = 0.0;
-				float enc = 0.0;
-				for (int d = 0; d < 8; d++) {
-					float an = float(d) * (TAU / 8.0);
-					float2 du = float2(cos(an), sin(an)) * k / reg_size;
-					float m1 = max(mask_tex.SampleLevel(pt, v_in.uv + du * 3.0, 0.0).b, mask_tex.SampleLevel(pt, v_in.uv + du * 5.8, 0.0).b);
-					float m2 = max(mask_tex.SampleLevel(pt, v_in.uv + du * 9.0, 0.0).b, mask_tex.SampleLevel(pt, v_in.uv + du * 12.0, 0.0).b);
-					if (max(m1, m2) > 0.5)
-						enc += 1.0;
-					if (d < 4) {
-						float mb = max(mask_tex.SampleLevel(pt, v_in.uv - du * 3.0, 0.0).b, mask_tex.SampleLevel(pt, v_in.uv - du * 5.8, 0.0).b);
-						zc = max(zc, min(m1, mb));
-					}
-				}
-				if (enc >= 5.0)
-					zc = 1.0;
-				if (zc > 0.5)
-					z = max(z, zc);
-			}
-		}
-		if (z > 0.0 && own_protected(px, own) && !spike(px))
-			return float4(col, 254.0 / 255.0);
-	}
-	return float4(col, 1.0 - z);
-}
-
-// ---------------------------------------------------------------- Clean Floor & Shadow-Free Background Pyramids
-
-// Seed pure map floor/site color (excludes white outlines, background, and masked holes)
-float4 PSPyrSeedMap(VertData v_in) : TARGET
-{
-	float4 me = clean.Sample(pt, v_in.uv);
-	if (me.a < 0.995)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float w = max(is_floor_clean(me.rgb), is_site_clean(me.rgb));
-	w *= (1.0 - is_white_line(me.rgb));
-	return float4(me.rgb * w, w);
-}
-
-// Seed pure live 3D game background color, ERODED ~5px away from map walls so Valorant's dark
-// drop-shadow border around exterior walls is NEVER diffused into teammate holes!
-float4 PSPyrSeedBg(VertData v_in) : TARGET
-{
-	float4 me = clean.Sample(pt, v_in.uv);
-	if (me.a < 0.995)
-		return float4(0.0, 0.0, 0.0, 0.0);
-	float is_mp = max(on_map_clean(me.rgb), on_map_color(me.rgb));
-	if (is_mp > 0.18)
-		return float4(0.0, 0.0, 0.0, 0.0);
-
-	// Reject the dark wall drop-shadow band within ~6.5px of any map interior or white wall
-	float2 tx = k / reg_size;
-	float near_wall = 0.0;
-	for (int i = 0; i < 8; i++) {
-		float an = float(i) * (TAU / 8.0);
-		float2 du = float2(cos(an), sin(an)) * tx;
-		float4 s1 = clean.SampleLevel(lin, v_in.uv + du * 3.2, 0.0);
-		float4 s2 = clean.SampleLevel(lin, v_in.uv + du * 6.5, 0.0);
-		near_wall = max(near_wall, max(on_map_color(s1.rgb), is_white_line(s1.rgb)));
-		near_wall = max(near_wall, max(on_map_color(s2.rgb), is_white_line(s2.rgb)));
-	}
-	float w = (1.0 - smoothstep(0.12, 0.40, is_mp)) * (1.0 - smoothstep(0.20, 0.55, near_wall));
-	return float4(me.rgb * w, w);
-}
-
-// Pull-Push downsample (2x2 bilinear average of premultiplied (val*w, w))
-float4 PSPyrDown(VertData v_in) : TARGET
-{
-	float2 o = pyr_texel;
-	float4 acc = float4(0.0, 0.0, 0.0, 0.0);
-	acc += pyr_map.SampleLevel(lin, v_in.uv + float2(-o.x, -o.y) * 0.5, 0.0);
-	acc += pyr_map.SampleLevel(lin, v_in.uv + float2( o.x, -o.y) * 0.5, 0.0);
-	acc += pyr_map.SampleLevel(lin, v_in.uv + float2(-o.x,  o.y) * 0.5, 0.0);
-	acc += pyr_map.SampleLevel(lin, v_in.uv + float2( o.x,  o.y) * 0.5, 0.0);
-	return acc * 0.25;
-}
-
-// Pull-Push upsample: combine fine level (pyr_map) with coarse upsampled level (pyr_map_up)
-float4 PSPyrUp(VertData v_in) : TARGET
-{
-	float4 fine = pyr_map.SampleLevel(pt, v_in.uv, 0.0);
-	float4 coarse = pyr_map_up.SampleLevel(lin, v_in.uv, 0.0);
-	float wf = fine.a;
-	float wc = coarse.a;
-	if (wf >= 0.999)
-		return fine;
-	if (wc <= 1e-5)
-		return fine;
-	float3 c_norm = coarse.rgb / wc;
-	float3 out_rgb = fine.rgb + c_norm * (1.0 - wf);
-	return float4(out_rgb, 1.0);
-}
-
-// ---------------------------------------------------------------- Atlas-Primary + Crisp Structural-Chord Paint
-
-#define FILL_HALF_DIRS 18
-#define FILL_STEPS 64
-
-float3 median3(float3 a, float3 b, float3 c)
-{
-	return max(min(a, b), min(max(a, b), c));
-}
-
-// Pack (kind in 0..2, steady in 0..1, thin in 0..0.5, dist in 0..63) bit-exact into float4.a (>= 0; miss = -1).
-// Avoids HLSL out/inout parameters which libobs-d3d11 silently drops to pass-by-value!
-float pack_exit(float kind, float steady, float thin, float dist)
-{
-	float q_st = floor(saturate(steady) * 31.0 + 0.5);
-	float q_th = floor(saturate(thin * 2.0) * 31.0 + 0.5);
-	return floor(clamp(dist, 0.0, 63.0) + 0.5) + q_st * 64.0 + q_th * 2048.0 + floor(kind + 0.5) * 65536.0;
-}
-
-// Decode packed float4.a into float4(kind, steady, thin, dist).
-float4 unpack_exit(float p)
-{
-	float kd = floor(p / 65536.0);
-	float r1 = p - kd * 65536.0;
-	float qth = floor(r1 / 2048.0);
-	float r2 = r1 - qth * 2048.0;
-	float qst = floor(r2 / 64.0);
-	float ds = r2 - qst * 64.0;
-	return float4(kd, qst / 31.0, qth / 62.0, ds);
-}
-
-// Step along du from a masked hole pixel until leaving the hole for 2 consecutive steps.
-// Classifies exit cleanly into: kind = 2 (crisp white outline), 1 (clean map floor/site/barrier), 0 (outside/void bg).
-// For kind == 0, returns the raw exit color `m` so PSPaint can measure bg color continuity across chords
-// (while still filling background holes exclusively with shadow-free `col_bg`).
-float4 hole_exit(float2 uv, float2 du)
-{
-	float prev = 0.0;
-	int _lim_fs = (k > 0.0) ? (FILL_STEPS) : (0);
-	for (int s = 1; s <= _lim_fs; s++) {
-		float a = clean.SampleLevel(pt, uv + du * float(s), 0.0).a;
-		if (a > 0.998 && prev > 0.998) {
-			float3 c1 = clean.SampleLevel(lin, uv + du * float(s), 0.0).rgb;
-			if (tealness(c1) > 0.20 || (teal_soft(c1) > 0.35 && is_cyan_barrier(c1) < 0.35)) {
-				prev = 0.0;
-				continue;
-			}
-			float3 c2 = clean.SampleLevel(lin, uv + du * (float(s) + 1.8), 0.0).rgb;
-			float3 c3 = clean.SampleLevel(lin, uv + du * (float(s) + 3.6), 0.0).rgb;
-			float3 m = median3(c1, c2, c3);
-			float3 e = max(abs(c1 - m), max(abs(c2 - m), abs(c3 - m)));
-			float steady = exp(-dot(e, e) * 55.0);
-
-			float2 dp = du * reg_size;
-			float2 side = float2(-dp.y, dp.x) / reg_size * 2.8;
-			float3 s1 = clean.SampleLevel(lin, uv + du * (float(s) + 1.8) + side, 0.0).rgb;
-			float3 s2 = clean.SampleLevel(lin, uv + du * (float(s) + 1.8) - side, 0.0).rgb;
-			float thin = min(length(c2 - s1), length(c2 - s2));
-			float ds = float(s) - 1.0;
-
-			// Classify exit: white exterior wall vs clean map interior vs outside 3D game world / void
-			if (is_white_line(m) > 0.45)
-				return float4(m, pack_exit(2.0, steady, thin, ds));
-			float mp = max(on_map_clean(m), on_map_color(m));
-			if (mp > 0.45) {
-				// Strip any leftover cone gray right at a teammate icon tip so cones never bleed into holes
-				if (s_cones > 0.0) {
-					float v = lv(m);
-					if (chroma(m) < 0.048 && v > 0.59 && v < 0.88)
-						m = lerp(m, FLOOR_GREY, s_cones);
-					else if (is_site_coned(m) > 0.35)
-						m = lerp(m, saturate(m - clamp(m.g - 0.598, 0.0, 0.40)), s_cones);
-				}
-				return float4(m, pack_exit(1.0, steady, thin, ds));
-			}
-			return float4(m, pack_exit(0.0, steady, 0.0, ds));
-		}
-		prev = a;
-	}
-	return float4(0.0, 0.0, 0.0, -1.0);
-}
-
-// Pure value-returning 90-deg orthogonal L-corner vote: returns float4(rgb * w, w).
-float4 eval_lcorner(
-	float4 r1, float4 u1, float4 o1, float4 uo1,
-	float4 r2, float4 u2, float4 o2, float4 uo2,
-	float3 col_map)
-{
-	if (r1.a >= 0.0 && r2.a >= 0.0 && o1.a >= 0.0 && o2.a >= 0.0 &&
-		u1.x > 0.5 && u2.x > 0.5 && uo1.x < 0.5 && uo2.x < 0.5) {
-		float w = 1.0 / (u1.w + u2.w + 4.0);
-		float3 c1 = (u1.x < 1.5) ? r1.rgb : col_map;
-		float3 c2 = (u2.x < 1.5) ? r2.rgb : col_map;
-		float t12 = (u1.w + 0.5) / (u1.w + u2.w + 1.0);
-		return float4(lerp(c1, c2, t12) * w, w);
-	}
-	return float4(0.0, 0.0, 0.0, 0.0);
-}
-
-float4 PSPaint(VertData v_in) : TARGET
-{
-	float4 me = clean.Sample(pt, v_in.uv);
-	if (me.a > 0.99)
-		return float4(me.rgb, 0.0);
-
-	float2 px = reg_origin + v_in.uv * reg_size;
-	float4 mp_u = pyr_map_up.SampleLevel(lin, v_in.uv, 0.0);
-	float4 bg_u = pyr_bg_up.SampleLevel(lin, v_in.uv, 0.0);
-	float3 col_map = mp_u.a > 1e-4 ? mp_u.rgb / mp_u.a : FLOOR_GREY;
-	float3 col_bg  = bg_u.a > 1e-4 ? bg_u.rgb / bg_u.a : me.rgb;
-
-	// 1. Primary: Rigid Clean Map Atlas (100% pixel-perfect real map geometry wherever observed clean!)
-	float atlas_w = 0.0;
-	float atlas_is_mp = 1.0;
-	float3 fill_atlas = col_map;
-	float4 pose = pose_tex.Sample(pt, float2(0.25, 0.5));
-	if (pose.w > 0.72) {
-		float2 auv = a_to_uv(q_to_a((px - centre) / radius, pose));
-		if (in_atlas_uv(auv)) {
-			float4 ac = atlas_col.SampleLevel(lin, auv, 0.0);
-			float4 am = atlas_meta.SampleLevel(lin, auv, 0.0);
-			float obs = am.r + am.g;
-			atlas_w = smoothstep(0.6, 2.2, obs);
-			if (atlas_w > 0.01) {
-				atlas_is_mp = am.r / max(obs, 1e-4);
-				float3 map_exact = lerp(col_map, ac.rgb, smoothstep(0.25, 0.75, ac.a));
-				// Crisp inside-map vs shadow-free live 3D background split
-				fill_atlas = lerp(col_bg, map_exact, smoothstep(0.38, 0.62, atlas_is_mp));
-			}
-		}
-	}
-
-	// 2. Cold-start fallback (and bg-island sanity check): Zero-Array 18 Orthogonal Frames (72 Rays)
-	//    Reconstructs crisp 1px straight walls, narrow corridors, AND 90-deg convex L-corners without eating the map!
-	float3 fill_cold = fill_atlas;
-	if (atlas_w < 0.98 || atlas_is_mp < 0.55) {
-		float3 acc_white = float3(0.0, 0.0, 0.0);
-		float ws_white = 0.0;
-		float3 acc_map = float3(0.0, 0.0, 0.0);
-		float ws_map = 0.0;
-		float3 acc_bg = float3(0.0, 0.0, 0.0);
-		float ws_bg = 0.0;
-		float ws_bg_same = 0.0;
-		float4 acc_lc = float4(0.0, 0.0, 0.0, 0.0);
-		float map_near_w = 0.0;
-		float bg_near_w = 0.0;
-
-		int _lim_fd = (k > 0.0) ? (FILL_HALF_DIRS) : (0);
-		for (int i = 0; i < _lim_fd; i++) {
-			float an = (float(i) + 0.5) * (PI * 0.5 / float(FILL_HALF_DIRS));
-			float2 u = float2(cos(an), sin(an));
-			float2 v = float2(-u.y, u.x);
-			float2 du = u * 0.75 * k / reg_size;
-			float2 dv = v * 0.75 * k / reg_size;
-
-			float4 a = hole_exit(v_in.uv,  du);
-			float4 b = hole_exit(v_in.uv, -du);
-			float4 c = hole_exit(v_in.uv,  dv);
-			float4 d = hole_exit(v_in.uv, -dv);
-
-			float4 ua = (a.a >= 0.0) ? unpack_exit(a.a) : float4(0.0, 0.0, 0.0, -1.0);
-			float4 ub = (b.a >= 0.0) ? unpack_exit(b.a) : float4(0.0, 0.0, 0.0, -1.0);
-			float4 uc = (c.a >= 0.0) ? unpack_exit(c.a) : float4(0.0, 0.0, 0.0, -1.0);
-			float4 ud = (d.a >= 0.0) ? unpack_exit(d.a) : float4(0.0, 0.0, 0.0, -1.0);
-
-			if (a.a >= 0.0) { float nw = 1.0 / ((ua.w + 1.5) * (ua.w + 1.5)); if (ua.x > 0.5) map_near_w += nw; else bg_near_w += nw; }
-			if (b.a >= 0.0) { float nw = 1.0 / ((ub.w + 1.5) * (ub.w + 1.5)); if (ub.x > 0.5) map_near_w += nw; else bg_near_w += nw; }
-			if (c.a >= 0.0) { float nw = 1.0 / ((uc.w + 1.5) * (uc.w + 1.5)); if (uc.x > 0.5) map_near_w += nw; else bg_near_w += nw; }
-			if (d.a >= 0.0) { float nw = 1.0 / ((ud.w + 1.5) * (ud.w + 1.5)); if (ud.x > 0.5) map_near_w += nw; else bg_near_w += nw; }
-
-			for (int ax = 0; ax < 2; ax++) {
-				float4 e1 = (ax == 0) ? a : c;
-				float4 e2 = (ax == 0) ? b : d;
-				float4 m1 = (ax == 0) ? ua : uc;
-				float4 m2 = (ax == 0) ? ub : ud;
-				if (e1.a >= 0.0 && e2.a >= 0.0) {
-					float len = m1.w + m2.w + 1.0;
-					float t_ab = (m1.w + 0.5) / len;
-					float3 df = e1.rgb - e2.rgb;
-					float d2 = dot(df, df);
-					float match = exp(-d2 * 180.0);
-					float st_min = min(m1.y, m2.y);
-					float th_min = min(m1.z, m2.z);
-
-					if (m1.x > 1.5 && m2.x > 1.5) {
-						// Crisp white exterior outline on both sides: carries 1px straight wall right across!
-						float w = match * (0.45 + th_min * 3.0) * (0.35 + 0.65 * st_min) / len;
-						acc_white += lerp(e1.rgb, e2.rgb, t_ab) * w;
-						ws_white += w;
-					} else if (m1.x > 0.5 && m1.x < 1.5 && m2.x > 0.5 && m2.x < 1.5) {
-						// Map floor / raised floor / bombsite / buy barrier on both sides
-						float m_map = 0.22 + 0.78 * exp(-d2 * 45.0);
-						float thin_boost = smoothstep(0.06, 0.16, th_min) * st_min * 0.6;
-						float w = m_map * (0.08 + thin_boost) * (0.35 + 0.65 * st_min) / len;
-						float t_col = lerp(smoothstep(0.32, 0.68, t_ab), t_ab, m_map);
-						acc_map += lerp(e1.rgb, e2.rgb, t_col) * w;
-						ws_map += w;
-					} else if (m1.x < 0.5 && m2.x < 0.5) {
-						// Shadow-free outside 3D game background on both sides
-						float w = 0.04 / len;
-						acc_bg += col_bg * w;
-						ws_bg += w;
-						// Track same-region background continuity (rejects fake chords linking bright outside world to dark interior cutouts)
-						ws_bg_same += w * exp(-d2 * 25.0);
-					}
-				}
-			}
-
-			acc_lc += eval_lcorner(a, ua, b, ub, c, uc, d, ud, col_map);
-			acc_lc += eval_lcorner(a, ua, b, ub, d, ud, c, uc, col_map);
-			acc_lc += eval_lcorner(b, ub, a, ua, c, uc, d, ud, col_map);
-			acc_lc += eval_lcorner(b, ub, a, ua, d, ud, c, uc, col_map);
-		}
-
-		// Crisp class priority:
-		// 1. Straight 1px white exterior wall continuation
-		// 2. Straight collinear map-to-map corridor chord
-		// 3. 90-deg orthogonal L-corner map reconstruction (where two perpendicular corridors meet at an outer corner)
-		// 4. Proximity-dominant map interior fallback
-		// 5. Shadow-free outside 3D game background
-		float mp_frac = map_near_w / max(map_near_w + bg_near_w, 1e-6);
-		float ws_lc = acc_lc.w;
-		if (ws_white > 0.015 && ws_white > (ws_map + ws_bg) * 0.28) {
-			fill_cold = acc_white / ws_white;
-		} else if (ws_map > 1e-5 && (ws_map * 18.0 >= ws_bg || mp_frac > 0.09)) {
-			fill_cold = acc_map / ws_map;
-		} else if (ws_lc > 0.02 && ws_bg_same < ws_lc * 0.65) {
-			fill_cold = acc_lc.rgb / ws_lc;
-		} else if (mp_frac > 0.36) {
-			fill_cold = col_map;
-		} else if (ws_bg > 1e-6) {
-			fill_cold = acc_bg / ws_bg;
-		} else {
-			fill_cold = lerp(col_bg, col_map, smoothstep(0.32, 0.42, mp_frac));
-		}
-
-		// Guard against stale atlas background islands floating inside a map-surrounded corridor or 90-deg corner
-		if (atlas_is_mp < 0.55 && ((ws_map > 1e-5 && ws_map * 12.0 >= ws_bg) || (ws_lc > 0.025 && ws_bg_same < ws_lc * 0.55) || mp_frac > 0.40))
-			atlas_w = 0.0;
-	}
-
-	float3 fill = lerp(fill_cold, fill_atlas, atlas_w);
-	float blend_w = saturate((1.0 - me.a) * 4.0) * s_mates;
-	float cold_smooth_mask = saturate((1.0 - me.a) * (1.0 - atlas_w));
-	return float4(lerp(me.rgb, fill, blend_w), cold_smooth_mask);
-}
-
-// 3x3 median ONLY over cold-start painted hole pixels (me.a > 0.05); unmasked and atlas-filled pixels stay 100% razor-sharp!
-float4 PSSmooth(VertData v_in) : TARGET
-{
-	float4 me = clean.Sample(pt, v_in.uv);
-	if (me.a < 0.05)
-		return float4(me.rgb, 1.0);
-	float2 tx = 1.0 / reg_size;
-	float3 p0 = clean.Sample(pt, v_in.uv + float2(-tx.x, -tx.y)).rgb;
-	float3 p1 = clean.Sample(pt, v_in.uv + float2(0.0, -tx.y)).rgb;
-	float3 p2 = clean.Sample(pt, v_in.uv + float2(tx.x, -tx.y)).rgb;
-	float3 p3 = clean.Sample(pt, v_in.uv + float2(-tx.x, 0.0)).rgb;
-	float3 p4 = me.rgb;
-	float3 p5 = clean.Sample(pt, v_in.uv + float2(tx.x, 0.0)).rgb;
-	float3 p6 = clean.Sample(pt, v_in.uv + float2(-tx.x, tx.y)).rgb;
-	float3 p7 = clean.Sample(pt, v_in.uv + float2(0.0, tx.y)).rgb;
-	float3 p8 = clean.Sample(pt, v_in.uv + float2(tx.x, tx.y)).rgb;
-	// Preserve connected 1px white walls (a 3x3 median would otherwise erase thin 1px lines)
-	if (is_white_line(p4) > 0.45) {
-		float nb_w = step(0.45, is_white_line(p0)) + step(0.45, is_white_line(p1)) + step(0.45, is_white_line(p2))
-			   + step(0.45, is_white_line(p3)) + step(0.45, is_white_line(p5))
-			   + step(0.45, is_white_line(p6)) + step(0.45, is_white_line(p7)) + step(0.45, is_white_line(p8));
-		if (nb_w >= 1.5)
-			return float4(p4, 1.0);
-	}
-	float3 lo;
-	lo = min(p1, p2); p2 = max(p1, p2); p1 = lo;
-	lo = min(p4, p5); p5 = max(p4, p5); p4 = lo;
-	lo = min(p7, p8); p8 = max(p7, p8); p7 = lo;
-	lo = min(p0, p1); p1 = max(p0, p1); p0 = lo;
-	lo = min(p3, p4); p4 = max(p3, p4); p3 = lo;
-	lo = min(p6, p7); p7 = max(p6, p7); p6 = lo;
-	lo = min(p1, p2); p2 = max(p1, p2); p1 = lo;
-	lo = min(p4, p5); p5 = max(p4, p5); p4 = lo;
-	lo = min(p7, p8); p8 = max(p7, p8); p7 = lo;
-	lo = min(p0, p3); p3 = max(p0, p3); p0 = lo;
-	lo = min(p5, p8); p8 = max(p5, p8); p5 = lo;
-	lo = min(p4, p7); p7 = max(p4, p7); p4 = lo;
-	lo = min(p3, p6); p6 = max(p3, p6); p3 = lo;
-	lo = min(p1, p4); p4 = max(p1, p4); p1 = lo;
-	lo = min(p2, p5); p5 = max(p2, p5); p2 = lo;
-	lo = min(p4, p7); p7 = max(p4, p7); p4 = lo;
-	lo = min(p4, p2); p2 = max(p4, p2); p4 = lo;
-	lo = min(p6, p4); p4 = max(p6, p4); p6 = lo;
-	lo = min(p4, p2); p2 = max(p4, p2); p4 = lo;
-	return float4(lerp(me.rgb, p4, smoothstep(0.05, 0.35, me.a)), 1.0);
-}
-
-// ---------------------------------------------------------------- Motion-Compensated Steady (gentle anti-flicker, zero smear!)
-
-float4 PSSteady(VertData v_in) : TARGET
-{
-	float4 cur = clean.Sample(pt, v_in.uv);
-	if (mask_valid < 0.5)
-		return float4(cur.rgb, 0.0);
-
-	float2 px = reg_origin + v_in.uv * reg_size;
-	float4 pose_c = pose_tex.Sample(pt, float2(0.25, 0.5));
-	float4 pose_p = pose_tex.Sample(pt, float2(0.75, 0.5));
-	// Only blend temporally when rigid pose is firmly locked (prevents ghosting/smearing on unwarped frames!)
-	if (pose_c.w <= 0.78)
-		return float4(cur.rgb, 0.0);
-
-	float2 q_cur = (px - centre) / radius;
-	float2 q_prv = a_to_q(q_to_a(q_cur, pose_c), float4(pose_p.xyz, 1.0));
-	float2 px_prev = centre + q_prv * radius;
-	float2 puv = (px_prev - mask_origin) / mask_size;
-	if (puv.x < 0.0 || puv.y < 0.0 || puv.x > 1.0 || puv.y > 1.0)
-		return float4(cur.rgb, 0.0);
-
-	float4 hist = hist_prev.Sample(lin, puv);
-	float2 tx = 1.0 / reg_size;
-	float m = 0.0;
-	float cn = 0.0;
-	for (int dy = -1; dy <= 1; dy++) {
-		for (int dx = -1; dx <= 1; dx++) {
-			float2 uv_n = v_in.uv + float2(float(dx), float(dy)) * tx * 1.5;
-			m = max(m, mask_tex.SampleLevel(pt, uv_n, 0.0).b);
-			cn = max(cn, cone_tex.SampleLevel(pt, uv_n, 0.0).r);
-		}
-	}
-	float cur_act = saturate(max(m, cn) * 2.0);
-	float active = max(cur_act, hist.a * 0.65);
-	if (active < 0.02)
-		return float4(cur.rgb, 0.0);
-
-	// Snap quickly on any real change (>0.12) so portraits/cones never ghost or bleed across frames!
-	float diff = length(cur.rgb - hist.rgb);
-	float snap = smoothstep(0.08, 0.16, diff);
-	float tau = 0.045;
-	float a = 1.0 - exp(-clamp(dt, 0.0, 0.1) / tau);
-	float blend_a = lerp(a, 1.0, snap);
-	float3 out_rgb = lerp(cur.rgb, lerp(hist.rgb, cur.rgb, blend_a), active);
-	return float4(out_rgb, max(cur_act, hist.a * 0.60));
-}
-
-// ---------------------------------------------------------------- blur & combined (unchanged API)
-
-float3 blend_fill(float2 px, float2 p, float r, float Rc)
-{
 	float3 acc = float3(0.0, 0.0, 0.0);
 	float ws = 1e-12;
 	float soft = 400.0 * k * k;
-	for (int i = 0; i < NB; i++) {
-		float2 tc = float2((float(i) + 0.5) / float(NB), 0.25);
-		float4 c = bnd.Sample(pt, tc);
-		if (c.a > 0.5) {
-			float2 dv = px - bnd.Sample(pt, float2(tc.x, 0.75)).xy;
-			float w = 1.0 / (dot(dv, dv) + soft);
-			acc += c.rgb * w;
-			ws += w;
+	[unroll] for (int i = 0; i < NB; i++) {
+		float4 c = bnd.SampleLevel(pt, float2((float(i) + 0.5) / float(NB), 0.25), 0.0);
+		float2 dv = px - bpoint(i).xy;
+		float w = c.a / (dot(dv, dv) + soft);
+		acc += c.rgb * w;
+		ws += w;
+	}
+	return float4(acc / ws, 1.0);
+}
+
+float3 fill_at(float2 px)
+{
+	return fill_tex.Sample(lin, (px - reg_origin) / reg_size).rgb;
+}
+
+// ---------------------------------------------------------------- tracking the map
+
+// 64x64 over the ring (q in -1..1): r = how much it looks like map, g = how much it can be trusted.
+// Only for the CPU search's read-back.
+float4 PSFeat(VertData v_in) : TARGET
+{
+	float2 q = v_in.uv * 2.0 - 1.0;
+	if (dot(q, q) > 0.93)
+		return float4(0.0, 0.0, 0.0, 1.0);
+	float2 p = centre + q * radius;
+	float step_px = radius / 128.0;   // a quarter of a 64th of the ring's diameter
+	float m = 0.0;
+	float w = 0.0;
+	[unroll] for (int j = 0; j < 4; j++) {
+		[unroll] for (int i = 0; i < 4; i++) {
+			float3 c = rgb_pt0(p + (float2(float(i), float(j)) - 1.5) * step_px);
+			m += mapness(c);
+			w += 1.0 - colored(c);
 		}
 	}
-	float3 rgb = acc / ws;
+	return float4(m / 16.0, w / 16.0, 0.0, 1.0);
+}
+
+// Where the turn search and the first iteration start: the CPU's seed, or last frame's pose moved
+// on by its speed.
+float4 base_pose()
+{
+	if (seed_on > 0.5)
+		return seed;
+	float4 p0 = prev_at(0);
+	float4 p1 = prev_at(1);
+	return float4(p0.x + p1.x * dt, p0.y, p0.zw + p1.yz * dt);
+}
+
+float2 fib_q(int j)
+{
+	float r = 0.92 * sqrt((float(j) + 0.5) / 256.0);
+	float a = float(j) * 2.39996323;
+	return float2(cos(a), sin(a)) * r;
+}
+
+// While locked and matching well, the search looks +-45 deg around the prediction in fine steps
+// (a flick); otherwise all round.
+bool rot_local()
+{
+	return prev_at(2).x > 0.99 && prev_at(1).w > 0.55 && seed_on < 0.5 && reset < 0.5;
+}
+
+float rot_angle(int i, bool local, float b)
+{
+	return local ? b + float(i - NROT / 2) * (TAU / float(NROT * 4)) : b + float(i) * (TAU / float(NROT));
+}
+
+// 96 turns x 8 chunks of 32 samples: sum of weight * (live map +-1) * (reference map +-1).
+float4 PSRot(VertData v_in) : TARGET
+{
+	int i = int(v_in.uv.x * float(NROT));
+	int ch = int(v_in.uv.y * float(NCH));
+	float4 b = base_pose();
+	float th = rot_angle(i, rot_local(), b.x);
+	float c = cos(th);
+	float s = sin(th);
+	float sc = exp(-b.y) * radius / ref_n;
+	float2 o = b.zw / ref_n;
+	float acc = 0.0;
+	float ws = 0.0;
+	[unroll] for (int n = 0; n < 32; n++) {
+		float2 q = fib_q(ch * 32 + n);
+		float3 lc = rgb_pt0(centre + q * radius);
+		float2 f = float2(mapness(lc), 1.0 - colored(lc));
+		float a = ref_lo.SampleLevel(lin, o + float2(c * q.x + s * q.y, -s * q.x + c * q.y) * sc, 0.0).r;
+		acc += f.g * (2.0 * f.r - 1.0) * (2.0 * a - 1.0);
+		ws += f.g;
+	}
+	return float4(acc, ws, 0.0, 1.0);
+}
+
+
+
+// The score at u (a turn's texel centre, or between two turns): the 8 chunks summed with 4 bilinear
+// taps of 2 rows each.
+float rot_at(float u)
+{
+	float2 a = float2(0.0, 0.0);
+	[unroll] for (int c = 0; c < NCH / 2; c++)
+		a += rot_tex.SampleLevel(lin, float2(u, (float(c) * 2.0 + 1.0) / float(NCH)), 0.0).rg;
+	return a.x / max(a.y, 1e-3);
+}
+
+float rot_score(int i)
+{
+	return rot_at((float(i) + 0.5) / float(NROT));
+}
+
+// 4x1: [0] the pose GN starts from, [1] (best turn score, jumped, searched locally, -), [2] [3] passed
+// on. The best pair of neighbouring turns first (2x2 texels a bilinear tap), then the better of the two,
+// refined with a parabola through its neighbours.
+float4 PSPick(VertData v_in) : TARGET
+{
+	int o = int(v_in.uv.x * 4.0);
+	if (o == 2)
+		return prev_at(2);
+	float4 b = base_pose();
+	bool local = rot_local();
+	bool locked = prev_at(2).x > 0.5 && seed_on < 0.5 && reset < 0.5;
+	float stp = local ? TAU / float(NROT * 4) : TAU / float(NROT);
+	float best = -10.0;
+	int bj = 0;
+	[unroll] for (int j = 0; j < NROT / 2; j++) {
+		float sp = rot_at((float(j) * 2.0 + 1.0) / float(NROT));
+		// leaning a little towards the prediction keeps a symmetric spot of the map from flipping
+		float off = local ? float(j * 2 - NROT / 2) + 0.5 : float(j * 2) + 0.5;
+		float sc = sp + (locked ? 0.04 * cos(off * stp) : 0.0);
+		if (sc > best) {
+			best = sc;
+			bj = j;
+		}
+	}
+	float s0 = rot_score(bj * 2);
+	float s1 = rot_score(bj * 2 + 1);
+	int bi = s1 > s0 ? bj * 2 + 1 : bj * 2;
+	float bs = max(s0, s1);
+	int ia = bi - 1, ib = bi + 1;
+	if (!local) {
+		ia = ia < 0 ? NROT - 1 : ia;
+		ib = ib >= NROT ? 0 : ib;
+	}
+	float sa = rot_score(max(ia, 0));
+	float sb = rot_score(min(ib, NROT - 1));
+	float den = sa - 2.0 * bs + sb;
+	bool edge = local && (ia < 0 || ib >= NROT);
+	float frac_off = (den < 0.0 && !edge) ? clamp(0.5 * (sa - sb) / den, -0.5, 0.5) : 0.0;
+	float th = rot_angle(bi, local, b.x) + frac_off * stp;
+	// When the search agrees with the prediction, the prediction is the finer of the two.
+	bool agree = locked && abs(wrap_angle(th - b.x)) < 0.5 * stp;
+	if (agree)
+		th = b.x;
+	if (o == 0)
+		return float4(wrap_angle(th), b.yzw);
+	if (o == 3)
+		return float4(cos(th), sin(th), exp(-b.y), 0.0);
+	bool jumped = !local || abs(wrap_angle(th - b.x)) > 0.035;
+	return float4(bs, jumped ? 1.0 : 0.0, local ? 1.0 : 0.0, 0.0);
+}
+
+// One sample of the 64x64 grid: its 16 terms of the normal equations, 4 per bank. Residuals: the
+// blurred reference's alpha against the live map/not-map; and on the map, the reference's luminance
+// against the live one. Robust weights keep icons, cones and the game behind from pulling.
+float4 gn_sample(int bank, int gx, int gy, float4 ps, float c, float s, float inv, bool lo, float photo)
+{
+	float2 g = (float2(float(gx), float(gy)) + 0.5) * (2.0 / float(GN_G)) - 1.0;
+	float2 p = floor(centre + g * (GN_SPAN * radius)) + 0.5;
+	float2 d = p - centre;
+	float2 w = float2(c * d.x + s * d.y, -s * d.x + c * d.y) * inv;
+	float2 uv = (ps.zw + w) / ref_n;
+	float3 col = rgb_pt0(p);
+	float3 a = lo ? ref_lo.SampleLevel(lin, uv, 0.0).rgb : ref_gn.SampleLevel(lin, uv, 0.0).rgb;
+	float4 l = ref_lum.SampleLevel(lin, uv, 0.0);
+
+	float L = mapness(col);
+	float w0 = dot(g, g) <= 1.0 ? 1.0 - colored(col) : 0.0;
+	float r = a.r - L;
+	float wr = w0 / (1.0 + r * r * 2.78);
+	float4 J = float4((a.g * w.y - a.b * w.x) / TH_SCALE, -(a.g * w.x + a.b * w.y) / TH_SCALE, a.g, a.b);
+	float r2 = l.r - lv(col);
+	float w2 = l.a > 0.97 ? photo * w0 / (1.0 + r2 * r2 * 156.25) : 0.0;
+	float4 K = float4((l.g * w.y - l.b * w.x) / TH_SCALE, -(l.g * w.x + l.b * w.y) / TH_SCALE, l.g, l.b);
+
+	if (bank == 0)
+		return wr * J.x * J + w2 * K.x * K;                                   // h00 h01 h02 h03
+	if (bank == 1)
+		return float4(wr * J.y * J.yzw + w2 * K.y * K.yzw, wr * J.z * J.z + w2 * K.z * K.z); // h11 h12 h13 h22
+	if (bank == 2)
+		return float4(wr * J.z * J.w + w2 * K.z * K.w, wr * J.w * J.w + w2 * K.w * K.w,
+			      wr * J.x * r + w2 * K.x * r2, wr * J.y * r + w2 * K.y * r2);  // h23 h33 b0 b1
+	return float4(wr * J.z * r + w2 * K.z * r2, wr * J.w * r + w2 * K.w * r2,
+		      w0 * (2.0 * L - 1.0) * (2.0 * a.r - 1.0), w0);                   // b2 b3 q w
+}
+
+// 256x64: four banks of 64x64, one pixel a sample of the grid. The first iteration (gn_photo < 0)
+// works on the most blurred picture, alpha only, after a jump of the turn (the search moved it, so
+// the pose may be a few pixels off), else on the mid-blurred one.
+float4 PSGNTerms(VertData v_in) : TARGET
+{
+	uint x = uint(v_in.uv.x * 256.0);
+	int bank = int(x >> 6);
+	bool lo = gn_photo < 0.0 && pose_at(1).y > 0.5;
+	float4 ps = pose_at(0);
+	return gn_sample(bank, int(x & 63u), int(v_in.uv.y * 64.0), ps, cos(ps.x), sin(ps.x), exp(-ps.y), lo,
+			 lo ? 0.0 : abs(gn_photo));
+}
+
+// 32x8: each bank's 64x64 summed 8x8 at a time (16 bilinear taps of 2x2 texels each).
+float4 PSGNSum(VertData v_in) : TARGET
+{
+	float2 o = floor(v_in.uv * float2(32.0, 8.0)) * 8.0;
+	float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+	[unroll] for (int j = 0; j < 4; j++) {
+		[unroll] for (int i = 0; i < 4; i++)
+			acc += gn_terms.SampleLevel(lin, (o + float2(float(i), float(j)) * 2.0 + 1.0) / float2(256.0, 64.0), 0.0);
+	}
+	return acc * 4.0;
+}
+
+// 4x1: the normal equations summed and solved (Cholesky). The last iteration also filters over
+// time: the turn is this frame's measurement (it can change a lot from one frame to the next);
+// the scale only changes with Valorant's settings (smoothed over a second, jumps followed at once);
+// the pivot moves with the player when the minimap keeps them centered (an alpha-beta filter).
+float4 PSGNSolve(VertData v_in) : TARGET
+{
+	int o = int(v_in.uv.x * 4.0);
+	float4 s0 = float4(0.0, 0.0, 0.0, 0.0);
+	float4 s1 = float4(0.0, 0.0, 0.0, 0.0);
+	float4 s2 = float4(0.0, 0.0, 0.0, 0.0);
+	float4 s3 = float4(0.0, 0.0, 0.0, 0.0);
+	// each bank's 8x8, 4x4 bilinear taps of 2x2 texels each
+	[unroll] for (int y = 0; y < 4; y++) {
+		float vy = (float(y) * 2.0 + 1.0) / 8.0;
+		[unroll] for (int x = 0; x < 4; x++) {
+			float ux = float(x) * 2.0 + 1.0;
+			s0 += gn_red.SampleLevel(lin, float2(ux / 32.0, vy), 0.0);
+			s1 += gn_red.SampleLevel(lin, float2((ux + 8.0) / 32.0, vy), 0.0);
+			s2 += gn_red.SampleLevel(lin, float2((ux + 16.0) / 32.0, vy), 0.0);
+			s3 += gn_red.SampleLevel(lin, float2((ux + 24.0) / 32.0, vy), 0.0);
+		}
+	}
+	s0 *= 4.0;
+	s1 *= 4.0;
+	s2 *= 4.0;
+	s3 *= 4.0;
+	float a00 = s0.x, a01 = s0.y, a02 = s0.z, a03 = s0.w;
+	float a11 = s1.x, a12 = s1.y, a13 = s1.z, a22 = s1.w;
+	float a23 = s2.x, a33 = s2.y;
+	float4 b = float4(s2.z, s2.w, s3.x, s3.y);
+	float qsum = s3.z;
+	float wsum = s3.w;
+
+	// Damping (Levenberg), and a pull keeping the scale where it was.
+	float tr = a00 + a11 + a22 + a33;
+	float lam = 1e-4 * tr + 1e-6;
+	a00 += lam; a11 += lam + 0.01 * tr; a22 += lam; a33 += lam;
+
+	// Cholesky 4x4
+	float l00 = sqrt(max(a00, 1e-12));
+	float l10 = a01 / l00, l20 = a02 / l00, l30 = a03 / l00;
+	float l11 = sqrt(max(a11 - l10 * l10, 1e-12));
+	float l21 = (a12 - l20 * l10) / l11, l31 = (a13 - l30 * l10) / l11;
+	float l22 = sqrt(max(a22 - l20 * l20 - l21 * l21, 1e-12));
+	float l32 = (a23 - l30 * l20 - l31 * l21) / l22;
+	float l33 = sqrt(max(a33 - l30 * l30 - l31 * l31 - l32 * l32, 1e-12));
+	float y0 = -b.x / l00;
+	float y1 = (-b.y - l10 * y0) / l11;
+	float y2 = (-b.z - l20 * y0 - l21 * y1) / l22;
+	float y3 = (-b.w - l30 * y0 - l31 * y1 - l32 * y2) / l33;
+	float x3 = y3 / l33;
+	float x2 = (y2 - l32 * x3) / l22;
+	float x1 = (y1 - l21 * x2 - l31 * x3) / l11;
+	float x0 = (y0 - l10 * x1 - l20 * x2 - l30 * x3) / l00;
+	float4 dp = float4(clamp(x0 / TH_SCALE, -0.15, 0.15), clamp(x1 / TH_SCALE, -0.05, 0.05), clamp(x2, -30.0, 30.0), clamp(x3, -30.0, 30.0));
+	bool ok = wsum > 300.0 && tr > 1e-9 && all(dp == dp);
+	float4 m = pose_at(0) + (ok ? dp : float4(0.0, 0.0, 0.0, 0.0));
+	float q = wsum > 1.0 ? qsum / wsum : 0.0;
+
+	if (gn_final < 0.5) {
+		if (o == 0)
+			return m;
+		if (o == 3)
+			return float4(cos(m.x), sin(m.x), exp(-m.y), 0.0);
+		return pose_at(o);
+	}
+
+	float4 f0 = prev_at(0);
+	float4 f1 = prev_at(1);
+	float4 f2 = prev_at(2);
+	if (reset > 0.5) {
+		f0 = seed;
+		f1 = float4(0.0, 0.0, 0.0, 0.0);
+		f2 = float4(0.0, 0.0, 0.0, 0.0);
+	} else if (seed_on > 0.5) {
+		f0 = float4(f0.x, seed.yzw);
+		f1 = float4(0.0, 0.0, 0.0, 0.0);
+	}
+	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
+	bool on = st.r > 0.5 && st.g < 0.01;
+	bool good = on && ok && q > Q_GOOD;
+	float idt = 1.0 / max(dt, 1e-3);
+	if (good) {
+		if (f2.x < 0.01) {
+			f0 = m;
+			f1 = float4(0.0, 0.0, 0.0, q);
+		} else {
+			float dls = m.y - f0.y;
+			f0.y += abs(dls) > 0.02 ? dls : dls * (1.0 - exp(-dt / 1.0));
+			float2 pred = f0.zw + f1.yz * dt;
+			float2 e = m.zw - pred;
+			if (length(e) > 4.0) {
+				f0.zw = m.zw;
+				f1.yz = float2(0.0, 0.0);
+			} else {
+				f0.zw = pred + 0.25 * e;
+				f1.yz += 0.02 * e * idt;
+			}
+			f1.x = 0.5 * f1.x + 0.5 * wrap_angle(m.x - f0.x) * idt;
+			f0.x = m.x;
+			f1.w = q;
+		}
+		f0.x = wrap_angle(f0.x);
+		f2.x = min(1.0, f2.x + dt / 0.1);
+		f2.y = 0.0;
+	} else {
+		f1.x *= 0.5;
+		f1.yz *= 0.5;
+		f2.x = max(0.0, f2.x - dt / 0.08);
+		f2.y = min(f2.y + dt, 1000.0);
+	}
+	if (o == 0)
+		return f0;
+	if (o == 1)
+		return f1;
+	if (o == 2)
+		return f2;
+	return float4(cos(f0.x), sin(f0.x), exp(-f0.y), 0.0);
+}
+
+// ---------------------------------------------------------------- drawing the clean map
+
+float ref_lod(float4 ps)
+{
+	return max(0.0, -ps.y * 1.442695); // log2(reference px per screen px)
+}
+
+// 1/8 region (a texel: fore_cell px, 2x2 samples): 1 where, on the map, something isn't the map:
+// much more colour than the reference has there, or much darker (icons, portraits, markers). Cones
+// only lift the grey: not these. Bombsites' letters (not in the reference) aren't either.
+float4 PSFore(VertData v_in) : TARGET
+{
+	float2 b0 = reg_origin + floor(v_in.uv * fore_size) * fore_cell;
+	float2 cc = b0 + 0.5 * fore_cell - centre;
+	float rr = radius + fore_cell;
+	if (dot(cc, cc) > rr * rr || pose_at(2).x <= 0.0)
+		return float4(0.0, 0.0, 0.0, 1.0);
+	float4 ps = pose_at(0);
+	float4 rt = pose_at(3);
+	float lod = ref_lod(ps);
+	float f = 0.0;
+	float R2 = radius * radius;
+
+	[unroll] for (int j = 0; j < 2; j++) {
+		[unroll] for (int i = 0; i < 2; i++) {
+			float2 p = b0 + (float2(float(i), float(j)) + 0.5) * (0.5 * fore_cell);
+			float2 d = p - centre;
+			float2 ru = to_ref_t(d, ps, rt) / ref_n;
+			float4 rc = ref_col.SampleLevel(lin, ru, lod);
+			float ea = ref_col.SampleLevel(lin, ru, lod + 1.0).a;
+			float3 L = rgb_pt0(p);
+			float exc = chroma(L) - chroma(rc.rgb);
+			float dl = lv(L) - lv(rc.rgb);
+			// Not the colour: a bombsite's own (the game's sites reach a pixel or so past the
+			// reference's in places). Nor a bombsite's letter, which stays (clean_at). Only a px or
+			// so inside the map's edge (ea, the reference's alpha a mip blurrier): at the edge the
+			// game behind bleeds in (scaling; in a recording, its chroma), which isn't an icon. Not
+			// wider: an icon hanging off the map may have only a few px on it. Your own icon, at the
+			// ring's center (the minimap follows you), may have none: there, off the map, anything
+			// coloured or bright counts too.
+			bool col = exc > 0.10 && site_col(L) * (1.0 - smoothstep(0.18, 0.22, chroma(L))) < 0.5;
+			bool hit = (col || (dl < -0.12 && lv(L) < 0.42)) && letter(L) < 0.5 && ea >= 0.98;
+			bool own = dot(d, d) < 100.0 * k * k && rc.a < 0.98 && (chroma(L) > 0.12 || lv(L) > 0.55);
+			f = ((hit || own) && dot(d, d) <= R2) ? 1.0 : f;
+		}
+	}
+	return float4(f, 0.0, 0.0, 1.0);
+}
+
+// Your own icon (Show yourself), on Fore's grid from the copy and last frame's Grow, so it runs alongside
+// the tracking instead of after it: (frames since found, the fit's weight, its center's offset from the
+// cell's center in px). The fit starts at last frame's center, else where the outline's colour is around
+// one of 4 spots. Not found, last frame's center is kept for up to 3 frames while the outline's colour
+// is still round it (it can drop out for a frame).
+float4 PSOwn(VertData v_in) : TARGET
+{
+	float2 b0 = reg_origin + floor(v_in.uv * fore_size) * fore_cell;
+	float2 cc = b0 + 0.5 * fore_cell - centre;
+	if (s_self <= 0.0 || dot(cc, cc) > (radius + fore_cell) * (radius + fore_cell))
+		return float4(0.0, 0.0, 0.0, 0.0);
+	// Last frame's center, as Grow left it (it runs after this pass; g: 1 found then, less per frame kept).
+	float4 gp = grow_tex.SampleLevel(pt, (floor(v_in.uv * fore_size) + 0.5) / fore_size, 0.0);
+	bool held = gp.g > 0.3;
+	float2 op = float2(0.0, 0.0);
+	float opre = 1.0;
+	[unroll] for (int j = 0; j < 2; j++) {
+		[unroll] for (int i = 0; i < 2; i++) {
+			float2 p = b0 + (float2(float(i), float(j)) + 0.5) * (0.5 * fore_cell);
+			float pre = 0.0;
+			[unroll] for (int q = 0; q < 8; q++) {
+				float2 dir = float2(cos(float(q) * (TAU / 8.0)), sin(float(q) * (TAU / 8.0)));
+				pre += own_col(rgb_pt0(p + dir * (8.5 * k))) > 0.5 ? 1.0 : 0.0;
+			}
+			op = pre > opre ? p : op;
+			opre = max(opre, pre);
+		}
+	}
+	[loop] for (int tr = 0; tr < 2; tr++) {
+		if (tr == 0 ? held : opre >= 2.0) {
+			float2 sp = tr == 0 ? b0 + 0.5 * fore_cell + gp.ba : op;
+			float3 o = own_ring(sp);
+			float wq = o.z > 0.0 ? own_check(sp + o.xy, tr == 0 && dot(o.xy, o.xy) < 16.0 * k * k ? 3.0 : 5.0) : 0.0;
+			if (wq > 0.0)
+				return float4(0.0, wq, sp + o.xy - (b0 + 0.5 * fore_cell));
+		}
+	}
+	// Kept only while the outline's colour is still round that center (the icon didn't move away).
+	float hp = 0.0;
+	[loop] for (int q2 = 0; q2 < 8; q2++) {
+		float2 dir = float2(cos(float(q2) * (TAU / 8.0)), sin(float(q2) * (TAU / 8.0)));
+		hp += own_col(rgb_pt0(b0 + 0.5 * fore_cell + gp.ba + dir * (8.5 * k))) > 0.5 ? 1.0 : 0.0;
+	}
+	if (held && hp >= 3.0)
+		return float4(4.0 * (1.0 - gp.g) + 1.0, 1e-4, gp.ba);
+	return float4(0.0, 0.0, 0.0, 0.0);
+}
+
+// Fore grown by `reach` (a disc of at most 3 texels).
+float4 PSGrow(VertData v_in) : TARGET
+{
+	float rg = reach / fore_cell;
+	float rg2 = rg * rg + 0.25;
+	float m = 0.0;
+	float2 oc = float2(0.0, 0.0); // your icon's center, from this cell's center (summed, weighted by fit)
+	float oa = 0.0;               // and frames since it was found
+	float on = 0.0;
+	[unroll] for (int j = -3; j <= 3; j++) {
+		[unroll] for (int i = -3; i <= 3; i++) {
+			float2 uv = v_in.uv + float2(float(i), float(j)) / fore_size;
+			float f = fore_tex.SampleLevel(pt, uv, 0.0).r;
+			m = float(i * i + j * j) <= rg2 ? max(m, f) : m;
+			float4 o = own_tex.SampleLevel(pt, uv, 0.0);
+			oc += o.g * (o.ba + float2(float(i), float(j)) * fore_cell);
+			oa += o.g * o.r;
+			on += o.g;
+		}
+	}
+	float ofound = on > 0.0 && s_self > 0.0 ? 1.0 - 0.25 * oa / on : 0.0;
+	return float4(m, ofound, oc / max(on, 1e-6));
+}
+
+float grow_at(float2 px)
+{
+	return grow_tex.SampleLevel(lin, (px - reg_origin) / (fore_size * fore_cell), 0.0).r;
+}
+
+// The game behind an icon that reaches past the map: the game around it, where that is neither
+// map nor icon.
+float3 remnant_fill(float2 px, float4 ps, float4 rt, float lod)
+{
+	float3 acc = float3(0.0, 0.0, 0.0);
+	float3 all = float3(0.0, 0.0, 0.0);
+	float n = 0.0;
+	float rad = reach + 3.0 * k;
+	[unroll] for (int i = 0; i < 8; i++) {
+		float a = float(i) * (TAU / 8.0) + 0.39;
+		float2 q = px + float2(cos(a), sin(a)) * rad;
+		float3 l = rgb_at0(q);
+		all += l;
+		float aq = ref_col.SampleLevel(lin, to_ref_t(q - centre, ps, rt) / ref_n, lod + 2.0).a;
+		if (aq < 0.3 && grow_at(q) < 0.05) {
+			acc += l;
+			n += 1.0;
+		}
+	}
+	return n > 0.0 ? acc / n : all / 8.0;
+}
+
+// The clean minimap at px: (rgb, how sure). `live` is the game's pixel there.
+float4 clean_at(float2 px, float3 live)
+{
+	float lock = pose_at(2).x;
+	float2 d = px - centre;
+	float r = length(d);
+	if (lock <= 0.0 || r > radius + 1.5 * k)
+		return float4(live, lock);
+	float4 ps = pose_at(0);
+	float4 rt = pose_at(3);
+	float lod = ref_lod(ps);
+	float4 rc = ref_col.SampleLevel(lin, to_ref_t(d, ps, rt) / ref_n, lod);
+	float g = grow_at(px);
+	float3 bg = live;
+	if (rc.a < 0.999 && g > 0.01)
+		bg = lerp(live, remnant_fill(px, ps, rt, lod), saturate(g * 1.5));
+	float3 cl = rc.rgb + (1.0 - rc.a) * bg;
+	// A bombsite's letter (not in the reference): the game's own, where it is darker than the map
+	// and no icon is near.
+	float dk = lv(rc.rgb) - lv(live) - 0.04;
+	if (dk > 0.0)
+		cl = lerp(cl, live, letter(live) * saturate(dk * 10.0) * (1.0 - saturate(g * 20.0)) * rc.a);
+	// Your own icon (Show yourself): the game's, in the ring round your portrait and where its
+	// outline's colour reaches out to the tip. Not the spike's icon over it (strong yellow).
+	if (s_self > 0.0) {
+		float2 gc = floor((px - reg_origin) / fore_cell) + 0.5;
+		float4 go = grow_tex.SampleLevel(pt, gc / fore_size, 0.0);
+		if (go.g > 0.1) {
+			float ro = length(px - (reg_origin + gc * fore_cell + go.ba));
+			// The tip: outline colour past the ring, yellower than the map under it. A vision cone over a
+			// bombsite is pale yellow too, but it only lifts the site's colour, so it is no yellower.
+			float ylift = (0.5 * (live.r + live.g) - live.b) - (0.5 * (cl.r + cl.g) - cl.b);
+			float a = max(1.0 - smoothstep(10.0 * k, 11.5 * k, ro), own_col(live) * smoothstep(0.03, 0.05, ylift) * (1.0 - smoothstep(16.0 * k, 19.0 * k, ro)));
+			a *= 1.0 - smoothstep(0.30, 0.40, 0.5 * (live.r + live.g) - live.b);
+			cl = lerp(cl, live, a * s_self);
+		}
+	}
+	float in_ring = 1.0 - smoothstep(radius - 1.0 * k, radius, r);
+	return float4(lerp(live, cl, in_ring), lock);
+}
+
+// The minimap with the clean layer: the clean map where locked; while not locked, hidden in the
+// colours around it (nothing of the real minimap shows while the cover can't place the map). Once the
+// minimap's ring isn't seen (the buy menu, the scoreboard), the game shows as it is while the cover
+// holds on, not a blur over the menu.
+float3 cleaned(float2 px, float3 live, float inside)
+{
+	float4 cl = clean_at(px, live);
+	if (cl.a >= 1.0)
+		return cl.rgb;
+	float gone = smoothstep(0.0, 0.15, state_tex.SampleLevel(pt, float2(0.5, 0.5), 0.0).g);
+	return lerp(lerp(live, fill_at(px), inside * (1.0 - gone)), cl.rgb, cl.a);
+}
+
+float inside_at(float r)
+{
+	return 1.0 - smoothstep(-2.0 * k, 14.0 * k, r - (radius + 5.0 * k));
+}
+
+// The cleaned region, for the blend's blur.
+float4 PSClean(VertData v_in) : TARGET
+{
+	float2 px = reg_origin + v_in.uv * reg_size;
+	float3 live = rgb_pt(px);
+	if (s_mates <= 0.0)
+		return float4(live, 1.0);
+	float3 cl = cleaned(px, live, inside_at(length(px - centre)));
+	return float4(lerp(live, cl, s_mates), 1.0);
+}
+
+// ---------------------------------------------------------------- blur & combined
+
+float3 blend_fill(float2 px, float2 p, float r, float Rc)
+{
+	float3 rgb = fill_at(px);
 	float band = 44.0 * k;
 	if (detail > 0.0 && r > Rc - band && r > 1.0) {
 		float2 q = centre + p / r * (2.0 * Rc + 4.0 * k - r);
@@ -2274,12 +1133,13 @@ float4 image_layer(float2 p, float r, float Rc)
 	return c * cov;
 }
 
-float debug_ring(float2 p, inout float3 rgb)
+// Debug: the ring the filter looks at and its probes (cyan; green/yellow/red per probe), the
+// reference map's edges where the filter places them (magenta), and found icons (purple).
+float3 debug_draw(float2 px, float2 p, float3 rgb)
 {
 	float r = length(p);
 	float ang = atan2(p.y, p.x);
-	float m = saturate(0.8 - abs(r - radius));
-	rgb = lerp(rgb, float3(0.2, 0.9, 1.0), m);
+	rgb = lerp(rgb, float3(0.2, 0.9, 1.0), saturate(0.8 - abs(r - radius)));
 	int i = int(floor(frac(ang / TAU) * float(PROBES)));
 	float pa = (float(i) + 0.5) * (TAU / float(PROBES));
 	float dm = saturate(5.0 * k - length(p - float2(cos(pa), sin(pa)) * radius) + 0.5);
@@ -2288,7 +1148,16 @@ float debug_ring(float2 p, inout float3 rgb)
 		float3 dc = hit.x > 0.5 ? float3(0.2, 1.0, 0.3) : (hit.y > 0.5 ? float3(1.0, 0.85, 0.2) : float3(1.0, 0.2, 0.2));
 		rgb = lerp(rgb, dc, dm);
 	}
-	return max(m, dm);
+	float4 ps = pose_at(0);
+	if (pose_at(2).x > 0.0 && r < radius) {
+		float lod = ref_lod(ps);
+		float a0 = ref_col.SampleLevel(lin, to_ref(p, ps) / ref_n, lod).a;
+		float ax = ref_col.SampleLevel(lin, to_ref(p + float2(1.0, 0.0), ps) / ref_n, lod).a;
+		float ay = ref_col.SampleLevel(lin, to_ref(p + float2(0.0, 1.0), ps) / ref_n, lod).a;
+		rgb = lerp(rgb, float3(1.0, 0.0, 1.0), 0.8 * saturate((abs(ax - a0) + abs(ay - a0)) * 3.0 - 0.6));
+		rgb = lerp(rgb, float3(0.55, 0.2, 1.0), 0.45 * grow_at(px));
+	}
+	return rgb;
 }
 
 float4 PSHalf(VertData v_in) : TARGET
@@ -2322,19 +1191,21 @@ float4 PSCombined(VertData v_in) : TARGET
 	float2 p = px - centre;
 	float r = length(p);
 	float Rc = radius + 5.0 * k;
+	// past the blend's feather, only your image or the probes draw
+	if (r > Rc + 14.0 * k && s_img <= 0.0 && !debug)
+		return float4(0.0, 0.0, 0.0, 0.0);
 	float3 c = rgb_pt(px);
+	float inside = inside_at(r);
+	float3 col = c;
 
-	float2 ruv = (px - reg_origin) / reg_size;
-	float4 cl = clean.Sample(pt, ruv);
-	float3 col = cl.rgb;
-
-	if (s_blend > 0.0) {
-		float mask = 1.0 - smoothstep(-2.0 * k, 14.0 * k, r - Rc);
-		if (mask > 0.0) {
-			float3 fill = blend_fill(px, p, r, Rc);
-			float3 under = (blur_mode > 0.5 && s_blend < 0.999) ? blurred_under(px) : col;
-			col = lerp(col, lerp(under, fill, s_blend), mask);
-		}
+	if (s_mates > 0.0 && inside > 0.0) {
+		float3 cl = have_clean ? clean.Sample(pt, (px - reg_origin) / reg_size).rgb : lerp(c, cleaned(px, c, inside), s_mates);
+		col = cl;
+	}
+	if (s_blend > 0.0 && inside > 0.0) {
+		float3 fill = blend_fill(px, p, r, Rc);
+		float3 under = (blur_mode > 0.5 && s_blend < 0.999) ? blurred_under(px) : col;
+		col = lerp(col, lerp(under, fill, s_blend), inside);
 	}
 
 	float3 rgb = lerp(c, col, fade);
@@ -2345,41 +1216,26 @@ float4 PSCombined(VertData v_in) : TARGET
 		rgb = rgb * (1.0 - im.a * w) + im.rgb * w;
 	}
 
-	if (debug) {
-		float zdbg = (s_mates > 0.0 && mask_valid > 0.5) ? mask_tex.Sample(pt, ruv).b : 0.0;
-		rgb = lerp(rgb, float3(1.0, 0.0, 1.0), 0.5 * zdbg);
-		debug_ring(p, rgb);
-	}
+	if (debug)
+		rgb = debug_draw(px, p, rgb);
 	return float4(to_out(rgb), 1.0);
 }
 
-technique Detect         { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSDetect(v_in); } }
-technique Fit            { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFit(v_in); } }
-technique Boundary       { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSBoundary(v_in); } }
-technique Down           { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSDown(v_in); } }
-technique OwnCand        { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSOwnCand(v_in); } }
-technique OwnCells       { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSOwnCells(v_in); } }
-technique OwnPick        { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSOwnPick(v_in); } }
-technique Cand           { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSCand(v_in); } }
-technique Cells          { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSCells(v_in); } }
-technique Feat           { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFeat(v_in); } }
-technique AtlasFeat      { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSAtlasFeat(v_in); } }
-technique PoseCoarse     { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPoseCoarse(v_in); } }
-technique PosePick       { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPosePick(v_in); } }
-technique GNReduce       { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGNReduce(v_in); } }
-technique GNSolve        { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGNSolve(v_in); } }
-technique Mask           { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSMask(v_in); } }
-technique ConeMask       { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSConeMask(v_in); } }
-technique AtlasColUpdate { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSAtlasColUpdate(v_in); } }
-technique AtlasMetaUpdate{ pass { vertex_shader = VSDefault(v_in); pixel_shader = PSAtlasMetaUpdate(v_in); } }
-technique Clean          { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSClean(v_in); } }
-technique PyrSeedMap     { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPyrSeedMap(v_in); } }
-technique PyrSeedBg      { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPyrSeedBg(v_in); } }
-technique PyrDown        { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPyrDown(v_in); } }
-technique PyrUp          { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPyrUp(v_in); } }
-technique Paint          { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPaint(v_in); } }
-technique Smooth         { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSSmooth(v_in); } }
-technique Steady         { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSSteady(v_in); } }
-technique Half           { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSHalf(v_in); } }
-technique Gauss          { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGauss(v_in); } }
-technique Combined       { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSCombined(v_in); } }
+technique DetectPre { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSDetectPre(v_in); } }
+technique Detect   { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSDetect(v_in); } }
+technique Fit      { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFit(v_in); } }
+technique Boundary { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSBoundary(v_in); } }
+technique Fill     { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFill(v_in); } }
+technique Feat     { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFeat(v_in); } }
+technique Rot      { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSRot(v_in); } }
+technique Pick     { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPick(v_in); } }
+technique GNTerms  { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGNTerms(v_in); } }
+technique GNSum    { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGNSum(v_in); } }
+technique GNSolve  { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGNSolve(v_in); } }
+technique Fore     { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFore(v_in); } }
+technique Own      { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSOwn(v_in); } }
+technique Grow     { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGrow(v_in); } }
+technique Clean    { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSClean(v_in); } }
+technique Half     { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSHalf(v_in); } }
+technique Gauss    { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGauss(v_in); } }
+technique Combined { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSCombined(v_in); } }

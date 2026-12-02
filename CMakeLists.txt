@@ -37,6 +37,8 @@ target_sources(
   PRIVATE
     src/plugin-main.cpp
     src/cover.cpp
+    src/maps.cpp
+    src/acquire.cpp
     src/util.cpp
     src/net.cpp
     src/server.cpp

@@ -11,6 +11,7 @@
 // GET  /settings/api/image?f=<uuid>        that picture, for the page's thumbnail
 #include "settings.hpp"
 #include "cover.hpp"
+#include "maps.hpp"
 #include "util.hpp"
 
 #include <obs-frontend-api.h>
@@ -144,8 +145,8 @@ std::string hotkey_text()
 	return out;
 }
 
-const char *SETTING_KEYS_INT[] = {"blend", "mates", "cones", "img"};
-const char *SETTING_KEYS_BOOL[] = {"keep_own", "auto", "debug", "img_round"};
+const char *SETTING_KEYS_INT[] = {"blend", "mates", "img"};
+const char *SETTING_KEYS_BOOL[] = {"auto", "debug", "img_round", "show_self"};
 struct Range {
 	const char *key;
 	double lo, hi;
@@ -188,6 +189,8 @@ std::string cover_json(obs_source_t *f)
 	o += ",\"width\":" + std::to_string(st.width) + ",\"height\":" + std::to_string(st.height);
 	o += std::string(",\"img_ok\":") + (st.img_ok ? "true" : "false");
 	o += ",\"img_w\":" + std::to_string(st.img_w) + ",\"img_h\":" + std::to_string(st.img_h);
+	o += ",\"map\":" + jstr(st.map) + std::string(",\"map_by_log\":") + (st.map_by_log ? "true" : "false");
+	o += ",\"track\":" + std::to_string(st.track) + ",\"match\":" + num(st.match);
 	o += ",\"settings\":" + settings_json(f);
 	return o + "}";
 }
@@ -251,6 +254,10 @@ HttpResp handle_state()
 	char *coll = obs_frontend_get_current_scene_collection();
 	o += jstr(coll ? coll : "");
 	bfree(coll);
+	maps::Status ms = maps::status();
+	o += ",\"maps\":{\"log\":" + std::string(ms.log ? "true" : "false") + ",\"map\":" + jstr(ms.map) +
+	     ",\"known\":" + std::to_string(ms.known) + ",\"ready\":" + std::to_string(ms.ready) +
+	     ",\"error\":" + jstr(ms.error) + "}";
 	o += ",\"covers\":" + covers + ",\"sources\":" + sources_json() + "}";
 	return json_resp(o);
 }

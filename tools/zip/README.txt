@@ -1,9 +1,9 @@
 Valorant Map Cover {version}
 ============================
 
-An OBS filter that hides Valorant's minimap on your stream: your teammates, their vision cones,
-or all of it, so viewers can't use your stream to see where your team is. It finds the minimap by
-itself and follows it if you change its size or position in Valorant's settings.
+An OBS filter that hides Valorant's minimap on your stream: a clean map (no teammates, no vision
+cones; you stay), or all of it, so viewers can't use your stream to see where your team is. It finds
+the minimap by itself and follows it if you change its size or position in Valorant's settings.
 
 Needs: OBS Studio 33 or newer on Windows 10 or 11.
 
@@ -35,6 +35,8 @@ Good to know
   on, a capture card, or a recording in a Media Source.
 - The filter is also under that source's Filters, as "Valorant Map Cover". Its properties there
   have a button that opens the settings page.
+- For the clean map, it downloads each map's minimap picture from valorant-api.com. It reads only
+  the map's name from Valorant's log on your PC, and nothing from the log leaves your PC.
 
 
 License

@@ -41,25 +41,24 @@
 	// ------------------------------------------------------------------ what the page offers
 
 	const PRESETS = [
-		{ id: 'mates', name: 'Teammates hidden', desc: 'The map stays readable. Teammates and their vision cones are gone.',
-			s: { mates: 100, cones: 100, keep_own: false, blend: 0, img: 0 } },
-		{ id: 'slight', name: 'Slight blend', badge: 'Recommended', desc: 'Teammates hidden, and the map softly blends into the game.',
-			s: { mates: 100, cones: 100, keep_own: false, blend: 20, blur: 2, img: 0 } },
+		{ id: 'mates', name: 'Clean map', desc: 'The map stays readable. Teammates and every vision cone are gone; you stay.',
+			s: { mates: 100, blend: 0, img: 0 } },
+		{ id: 'slight', name: 'Slight blend', badge: 'Recommended', desc: 'The clean map, softly blended into the game.',
+			s: { mates: 100, blend: 20, blur: 2, img: 0 } },
 		{ id: 'whole', name: 'Whole map hidden', desc: 'The minimap fills with the game around it. Nothing left to read.',
-			s: { blend: 100, mates: 0, cones: 0, img: 0 } },
+			s: { blend: 100, mates: 0, img: 0 } },
 		{ id: 'img', name: 'Your image', desc: 'Your own picture or GIF sits exactly over the minimap.', needsImage: true,
-			s: { blend: 100, img: 100, mates: 0, cones: 0 } },
+			s: { blend: 100, img: 100, mates: 0 } },
 	];
-	const LAYER_KEYS = ['mates', 'cones', 'blend', 'img'];
+	const LAYER_KEYS = ['mates', 'blend', 'img'];
 	const IMG_TYPES = 'image/png,image/jpeg,image/gif,image/webp,image/bmp';
 	const IMG_MAX = 32 * 1024 * 1024;
 
 	const pct = (v) => Math.round(v * 100) + '%';
 	const LAYERS = [
-		{ key: 'cones', onOff: true, name: 'Hide vision cones', desc: 'Teammates’ light grey “looking” wedges go back to the floor grey. The map stays readable.', subs: [
-			{ type: 'toggle', key: 'keep_own', label: 'Keep my own cone', hint: 'Hide only your teammates’ cones' },
+		{ key: 'mates', onOff: true, name: 'Clean map', desc: 'The minimap is redrawn from a clean picture of the map, turned and placed exactly where Valorant draws it: no teammates, no vision cones, no markers. While it can’t place the map (a moment after a new map loads) the minimap is filled with the game around it instead.', subs: [
+			{ type: 'toggle', key: 'show_self', label: 'Show yourself', hint: 'Your own icon (the pale-yellow outline) shows through. Teammates and the spike stay hidden.' },
 		] },
-		{ key: 'mates', onOff: true, name: 'Hide teammates', desc: 'Teammate icons are painted over with the map around them, walls carried straight through.' },
 		{ key: 'blend', name: 'Blend into the game', desc: 'The minimap fills with the colours of the game around it. At 100% the map is gone; below that the cleaned map shows through, softly.', subs: [
 			{ type: 'range', key: 'blur', label: 'Blur what shows through', hint: 'Below 100% only', min: 0, max: 16, step: 1, fmt: (v) => (v == 0 ? 'Sharp' : v + ' px') },
 			{ type: 'range', key: 'smooth', label: 'Smoothing', hint: 'Higher is calmer while you move', min: 0, max: 1, step: 0.01, fmt: (v) => (v == 0 ? 'Off' : (+v).toFixed(2) + ' s') },
@@ -405,7 +404,7 @@
 			el('details', { class: 'adv' },
 				el('summary', { text: 'Troubleshooting' }),
 				el('div', { class: 'rows' },
-					toggleRow({ key: 'debug', label: 'Show probes', hint: 'Cyan ring: where it looks. Green, yellow or red: the ring it found. Magenta: teammates. Also on stream, so turn it off after.' }))));
+					toggleRow({ key: 'debug', label: 'Show probes', hint: 'Cyan ring: where it looks. Green, yellow or red: the ring it found. Magenta: the map’s edges where the clean map is placed. Purple: icons found on the map. Also on stream, so turn it off after.' }))));
 	}
 
 	function build() {
@@ -440,6 +439,13 @@
 		return 'Hotkey ' + one.split(' + ').map((k) => `<kbd>${k.replace(/[<>&]/g, '')}</kbd>`).join('+');
 	}
 
+	// The clean map without a map picture yet: why.
+	function mapsWait() {
+		const m = st.maps || {};
+		if (!m.known) return m.error ? ` · Can’t get the map pictures (${m.error}): the minimap is filled in meanwhile` : ' · Getting the map pictures…';
+		return m.log ? ' · Waiting for a map (Valorant’s log names it)…' : ' · Recognizing the map…';
+	}
+
 	function status(c) {
 		const fmt = (v) => (+v).toFixed(2).replace(/\.?0+$/, '');
 		const ring = `Ring ${fmt(c.settings.radius)} px at ${fmt(c.settings.cx)}, ${fmt(c.settings.cy)}`;
@@ -451,7 +457,11 @@
 		if (c.searching) return { dot: 'search', title: 'Ready, waiting for the minimap', sub: 'The cover locks on as soon as the minimap is on screen, at any Minimap Size or place.' + tip };
 		if (c.seen === 1) {
 			const fit = c.fit >= 0 ? ` · fits ${Math.round(c.fit * 100)}%` : '';
-			return { dot: 'ok', title: c.active ? 'Minimap found, covered on stream' : 'Minimap found', sub: (c.active ? '' : 'This source isn’t in the program scene right now. ') + ring + fit };
+			let map = '';
+			if (c.track === 1) map = ` · ${c.map}${c.map_by_log ? '' : ' (found by looking)'}, placed`;
+			else if (c.track === 0) map = ` · ${c.map}: placing the map…`;
+			else if (c.settings.mates > 0 && c.settings.blend < 100) map = mapsWait();
+			return { dot: 'ok', title: c.active ? 'Minimap found, covered on stream' : 'Minimap found', sub: (c.active ? '' : 'This source isn’t in the program scene right now. ') + ring + fit + map };
 		}
 		if (c.seen === 0) return { dot: 'warn', title: 'Minimap not on screen', sub: 'Normal in menus, the shop and between rounds. The cover comes back by itself.' + tip };
 		return { dot: 'off', title: 'Starting…', sub: ring };

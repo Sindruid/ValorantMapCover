@@ -15,6 +15,7 @@ not, see <https://www.gnu.org/licenses/>
 */
 
 #include "cover.hpp"
+#include "maps.hpp"
 #include "net.hpp"
 #include "server.hpp"
 #include "settings.hpp"
@@ -32,7 +33,7 @@ using namespace mapcover;
 
 MODULE_EXPORT const char *obs_module_description(void)
 {
-	return "Valorant Map Cover: hides Valorant's minimap on stream (teammates, vision cones, or all of it).";
+	return "Valorant Map Cover: hides Valorant's minimap on stream (a clean map without teammates or vision cones, or all of it).";
 }
 
 #ifdef MAPCOVER_TEST_ID
@@ -98,6 +99,7 @@ static void on_event(enum obs_frontend_event ev, void *)
 bool obs_module_load(void)
 {
 	net_init();
+	maps::start();
 	register_cover();
 	set_open_settings([] { open_settings(); });
 	hotkey_id = obs_hotkey_register_frontend(
@@ -128,6 +130,7 @@ void obs_module_unload(void)
 	updater_stop();
 	server::stop();
 	stop_covers();
+	maps::stop();
 	set_toggle_hotkey(OBS_INVALID_HOTKEY_ID);
 	if (hotkey_id != OBS_INVALID_HOTKEY_ID)
 		obs_hotkey_unregister(hotkey_id);

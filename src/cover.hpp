@@ -40,6 +40,10 @@ struct CoverStatus {
 	bool img_too_big = false;          // ... it didn't, because it's too big
 	int img_w = 0, img_h = 0;          // its size
 	std::string img_file;              // the file it last tried to load
+	std::string map;                   // the clean map drawn ("" none yet)
+	bool map_by_log = false;           // ... named by Valorant's log (else found by looking)
+	int track = -1;                    // the clean map: -1 off, 0 looking for where the map is, 1 placed
+	double match = -1;                 // how well the map matches (0..1), -1 not known
 };
 
 // Every Map Cover filter in the scene collection, with a reference each (release with
