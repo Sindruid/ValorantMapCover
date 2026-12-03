@@ -288,7 +288,7 @@ Data clean_patch(obs_data_t *in)
 	for (auto k : SETTING_KEYS_INT)
 		if (obs_data_has_user_value(in, k)) {
 			long long v = obs_data_get_int(in, k);
-			v = std::clamp<long long>((v + 5) / 10 * 10, 0, 100);
+			v = std::clamp<long long>(v, 0, 100);
 			obs_data_set_int(out.get(), k, v);
 		}
 	for (auto k : SETTING_KEYS_BOOL)

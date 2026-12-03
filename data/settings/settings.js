@@ -44,7 +44,7 @@
 		{ id: 'mates', name: 'Clean map', desc: 'The map stays readable. Teammates and every vision cone are gone; you stay.',
 			s: { mates: 100, blend: 0, img: 0 } },
 		{ id: 'slight', name: 'Slight blend', badge: 'Recommended', desc: 'The clean map, softly blended into the game.',
-			s: { mates: 100, blend: 20, blur: 2, img: 0 } },
+			s: { mates: 100, blend: 12, blur: 1, img: 0 } },
 		{ id: 'whole', name: 'Whole map hidden', desc: 'The minimap fills with the game around it. Nothing left to read.',
 			s: { blend: 100, mates: 0, img: 0 } },
 		{ id: 'img', name: 'Your image', desc: 'Your own picture or GIF sits exactly over the minimap.', needsImage: true,
@@ -168,8 +168,10 @@
 
 	function layerBlock(L) {
 		const sw = el('input', { type: 'checkbox', 'aria-label': L.name });
-		const strength = el('input', { type: 'range', min: 10, max: 100, step: 10, 'aria-label': L.name + ' strength' });
-		const out = el('span', { class: 'value' });
+		const strength = el('input', { type: 'range', min: 1, max: 100, step: 1, 'aria-label': L.name + ' strength' });
+		// type any whole percent here, or drag the slider
+		const num = el('input', { type: 'number', class: 'pct-in', min: 1, max: 100, step: 1, inputmode: 'numeric', 'aria-label': L.name + ' strength in percent' });
+		const out = el('span', { class: 'value pct' }, num, el('span', { class: 'pct-sign', text: '%' }));
 		const subBox = L.subs ? el('div', { class: 'sub' }, L.subs.map((s) => (s.type === 'toggle' ? toggleRow(s) : rangeRow(s)))) : null;
 		const picker = L.image ? imagePicker() : null;
 		const block = el('div', { class: 'layer' + (L.image ? ' image-layer' : '') },
@@ -179,7 +181,7 @@
 				el('div', { class: 'layer-desc', text: L.desc })),
 			picker,
 			L.onOff ? null : el('div', { class: 'strength' }, strength, out),
-			L.onOff ? null : el('div', { class: 'ticks', style: 'margin-left:52px;margin-right:64px', 'aria-hidden': 'true' }, Array.from({ length: 10 }, () => el('i'))),
+			L.onOff ? null : el('div', { class: 'ticks', style: 'margin-left:52px;margin-right:76px', 'aria-hidden': 'true' }, Array.from({ length: 10 }, () => el('i'))),
 			subBox);
 		const remember = (v) => { if (v > 0) store.set(`last.${L.key}`, v); };
 		sw.addEventListener('change', () => {
@@ -192,21 +194,30 @@
 			change({ [L.key]: v });
 		});
 		if (L.image) dropTarget(block);
-		strength.addEventListener('input', () => {
+		const setTo = (v) => {
 			fillRange(strength);
-			out.textContent = strength.value + '%';
-			remember(+strength.value);
-			change({ [L.key]: +strength.value });
+			remember(v);
+			change({ [L.key]: v });
+		};
+		strength.addEventListener('input', () => { num.value = strength.value; setTo(+strength.value); });
+		num.addEventListener('input', () => {
+			const v = Math.round(+num.value);
+			if (!num.value || !(v >= 1 && v <= 100)) return;   // still typing, or out of range
+			strength.value = v;
+			setTo(v);
 		});
+		num.addEventListener('change', () => { num.value = Math.min(100, Math.max(1, Math.round(+num.value) || +strength.value)); num.dispatchEvent(new Event('input')); });
+		num.addEventListener('keydown', (e) => { if (e.key === 'Enter') num.blur(); });
 		ctl[L.key] = {
 			set(v) {
 				v = +v || 0;
 				sw.checked = v > 0;
 				block.classList.toggle('off', v <= 0);
-				if (document.activeElement !== strength) strength.value = Math.max(10, v);
-				strength.disabled = v <= 0;
+				if (document.activeElement !== strength) strength.value = Math.max(1, v);
+				if (document.activeElement !== num) num.value = Math.max(1, v);
+				strength.disabled = num.disabled = v <= 0;
 				fillRange(strength);
-				out.textContent = v > 0 ? v + '%' : 'Off';
+				out.classList.toggle('is-off', v <= 0);
 				if (subBox) subBox.hidden = v <= 0;
 			},
 		};

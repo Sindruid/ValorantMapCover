@@ -1589,7 +1589,7 @@ void read_snapshot(Cover *d)
 
 void cover_defaults(obs_data_t *s)
 {
-	obs_data_set_default_int(s, "blend", 20);
+	obs_data_set_default_int(s, "blend", 12);
 	obs_data_set_default_int(s, "mates", 100);
 	obs_data_set_default_double(s, "map_scale", DEF_SCALE);
 	obs_data_set_default_int(s, "img", 0);
@@ -1597,7 +1597,7 @@ void cover_defaults(obs_data_t *s)
 	obs_data_set_default_double(s, "img_scale", 1.0);
 	obs_data_set_default_bool(s, "img_round", true);
 	obs_data_set_default_bool(s, "show_self", true);
-	obs_data_set_default_double(s, "blur", 2.0);
+	obs_data_set_default_double(s, "blur", 1.0);
 	obs_data_set_default_double(s, "smooth", 0.15);
 	obs_data_set_default_double(s, "detail", 0.0);
 	obs_data_set_default_double(s, "hold", 1.5);
@@ -1733,9 +1733,9 @@ std::function<void()> g_open_settings;
 
 void percent_list(obs_properties_t *p, const char *key, const char *label)
 {
-	obs_property_t *l = obs_properties_add_list(p, key, label, OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	for (int pct = 0; pct <= 100; pct += 10)
-		obs_property_list_add_int(l, pct == 0 ? "Off" : (std::to_string(pct) + "%").c_str(), pct);
+	// any whole percent (0 = off)
+	obs_property_t *l = obs_properties_add_int_slider(p, key, label, 0, 100, 1);
+	obs_property_int_set_suffix(l, "%");
 }
 
 // OBS's own properties window: everything is here too, but the settings page is the nicer way.

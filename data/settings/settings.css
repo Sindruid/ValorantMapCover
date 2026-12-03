@@ -247,6 +247,11 @@ input[type=range]::-moz-range-thumb { width: 14px; height: 14px; border-radius: 
 .layer.off .layer-name { color: var(--muted); }
 .strength { display: grid; grid-template-columns: 1fr 52px; gap: 12px; align-items: center; margin: 10px 0 0 52px; }
 .strength .value { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; font-size: 13px; }
+.strength { grid-template-columns: 1fr 64px; }
+.strength .pct { display: flex; align-items: center; justify-content: flex-end; gap: 3px; }
+.strength .pct-in { width: 46px; padding: 3px 5px; text-align: right; font-weight: 600; font-size: 13px; -moz-appearance: textfield; appearance: textfield; }
+.strength .pct-in::-webkit-inner-spin-button, .strength .pct-in::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.strength .pct.is-off .pct-in { color: var(--muted); }
 .ticks { display: flex; justify-content: space-between; margin: -3px 0 0; padding: 0 7px; pointer-events: none; }
 .ticks i { width: 1px; height: 5px; background: var(--line2); }
 .sub {
