@@ -989,26 +989,23 @@ float grow_at(float2 px)
 	return grow_tex.SampleLevel(lin, (px - reg_origin) / (fore_size * fore_cell), 0.0).r;
 }
 
-// The game behind an icon that reaches past the map: the game around it, where that is neither
-// map nor icon.
+// The game behind an icon that reaches past the map: the game around it, where that is neither map
+// nor icon (two rings of samples, weighted softly so the estimate doesn't jump as the map turns). Where
+// none is found, the colours around the minimap; never the map's grey.
 float3 remnant_fill(float2 px, float4 ps, float4 rt, float lod)
 {
 	float3 acc = float3(0.0, 0.0, 0.0);
-	float3 all = float3(0.0, 0.0, 0.0);
 	float n = 0.0;
 	float rad = reach + 3.0 * k;
-	[unroll] for (int i = 0; i < 8; i++) {
-		float a = float(i) * (TAU / 8.0) + 0.39;
-		float2 q = px + float2(cos(a), sin(a)) * rad;
-		float3 l = rgb_at0(q);
-		all += l;
+	[loop] for (int i = 0; i < 16; i++) {
+		float a = float(i) * (TAU / 8.0) + (i < 8 ? 0.39 : 0.39 + TAU / 16.0);
+		float2 q = px + float2(cos(a), sin(a)) * (i < 8 ? rad : 2.0 * rad);
 		float aq = ref_col.SampleLevel(lin, to_ref_t(q - centre, ps, rt) / ref_n, lod + 2.0).a;
-		if (aq < 0.3 && grow_at(q) < 0.05) {
-			acc += l;
-			n += 1.0;
-		}
+		float w = (1.0 - smoothstep(0.1, 0.3, aq)) * (1.0 - smoothstep(0.02, 0.1, grow_at(q))) * (i < 8 ? 1.0 : 0.5);
+		acc += rgb_at0(q) * w;
+		n += w;
 	}
-	return n > 0.0 ? acc / n : all / 8.0;
+	return (acc + fill_at(px) * 0.25) / (n + 0.25);
 }
 
 // The clean minimap at px: (rgb, how sure). `live` is the game's pixel there.
@@ -1026,7 +1023,11 @@ float4 clean_at(float2 px, float3 live)
 	float g = grow_at(px);
 	float3 bg = live;
 	if (rc.a < 0.999 && g > 0.01)
-		bg = lerp(live, remnant_fill(px, ps, rt, lod), saturate(g * 1.5));
+	{
+		float3 rf = remnant_fill(px, ps, rt, lod);
+		float3 dv = abs(live - rf);
+		bg = lerp(live, rf, saturate(g * 1.5) * smoothstep(0.06, 0.14, max(dv.r, max(dv.g, dv.b))));
+	}
 	float3 cl = rc.rgb + (1.0 - rc.a) * bg;
 	// A bombsite's letter (not in the reference): the game's own, where it is darker than the map
 	// and no icon is near.
