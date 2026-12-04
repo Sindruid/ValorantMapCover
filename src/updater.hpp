@@ -13,6 +13,12 @@
 // It never updates while OBS is streaming, recording or running the replay buffer or virtual
 // camera, or while another OBS is open. It only updates the installed copy in
 // %ProgramData%\obs-studio\plugins\mapcover: a copy installed anywhere else gets a download link.
+//
+// It also uninstalls Map Cover, from the settings page's "Uninstall" link, with the same uninstaller
+// Windows' "Installed apps" runs: that asks Windows for permission, then (if the streamer asked)
+// Map Cover's filters come off every source, OBS closes, the uninstaller removes Map Cover (and its
+// config folder, if asked), and a small script opens OBS again. Same rules: not while live and so on.
+// A copy installed by hand gets told which folder to delete.
 #pragma once
 
 #include "server.hpp"
@@ -29,6 +35,8 @@ void updater_stop(); // OBS is closing, or the module unloads
 
 // GET  /settings/api/self-update[?check=1]   the card's state
 // POST /settings/api/self-update?do=install  starts updating; ?do=dismiss forgets an error
+// POST /settings/api/self-update?do=uninstall[&scenes=1][&files=1]  starts uninstalling (u_phase)
+// POST /settings/api/self-update?do=open_folder  opens the folder of a copy installed by hand
 HttpResp updater_api(const HttpReq &r);
 
 // server::start(): the port and key the OBS before an update listened with, once

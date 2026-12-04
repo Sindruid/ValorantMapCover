@@ -23,7 +23,8 @@ Install by hand
 
 To update, close OBS and replace the mapcover folder with the new one. (Installed this way, the
 settings page can't update it by itself: it tells you when there's a new version.)
-To uninstall, close OBS and delete C:\ProgramData\obs-studio\plugins\mapcover.
+To uninstall, close OBS and delete C:\ProgramData\obs-studio\plugins\mapcover. (Installed with the
+installer, it uninstalls from the settings page instead: Uninstall, at the bottom.)
 
 
 Good to know

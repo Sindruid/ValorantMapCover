@@ -13,6 +13,12 @@
 ; file), installs, and opens that same OBS again with its own command line, as the user who
 ; started it (not elevated).
 ;
+; Uninstall mode, started by the settings page's Uninstall link (src/updater.cpp) as
+; uninstall\unins000.exe /VERYSILENT /MAPCOVERUNINSTALL=<uninstall.txt>: once Windows gave permission it
+; writes the "ready" file (OBS then closes itself), waits up to 2 minutes for that OBS to be gone
+; (or for the "cancel" file), removes Map Cover and, if asked, its config folder. The plugin opens
+; OBS again itself (the uninstaller runs elevated).
+;
 ; For testing without touching a real OBS: /DTest=1 installs for the current user only into
 ; /DTestDir=<folder>, /DObsProcess=<name.exe> changes which program counts as "OBS is open",
 ; /DTestObs=<path to obs64.exe> is the OBS it looks for and opens, and /DObsParams=--multi.
@@ -120,6 +126,9 @@ var
   { update mode (see the top) }
   UpdateMode, ObsClosed, Reopened: Boolean;
   UpdPid, UpdExe, UpdDir, UpdArgs, UpdReady, UpdCancel, UpdVersion: String;
+  { uninstall mode (see the top) }
+  UninstMode, UninstFiles: Boolean;
+  UninstPid, UninstReady, UninstCancel, UninstConfig: String;
 
 { update.txt, written by the plugin (UTF-8):
     MAPCOVER-UPDATE-1 / OBS's process id / obs64.exe / its folder / its arguments / the ready file /
@@ -365,10 +374,89 @@ begin
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
 end;
 
-function InitializeUninstall(): Boolean;
+{ uninstall.txt, written by the plugin (UTF-8, with a BOM):
+    MAPCOVER-UNINSTALL-1 / OBS's process id / the ready file / the cancel file / the plugin's config
+    folder / "delete" (that folder too) or "keep" }
+function ReadUninstallTask(Path: String): Boolean;
+var
+  Lines: TArrayOfString;
+  Want: String;
 begin
+  Result := False;
+  if not LoadStringsFromFile(Path, Lines) then
+  begin
+    Log('uninstall: can''t read ' + Path);
+    Exit;
+  end;
+  if (GetArrayLength(Lines) < 6) or (Lines[0] <> 'MAPCOVER-UNINSTALL-1') then
+  begin
+    Log('uninstall: ' + Path + ' isn''t an uninstall task');
+    Exit;
+  end;
+  UninstPid := Trim(Lines[1]);
+  UninstReady := Lines[2];
+  UninstCancel := Lines[3];
+  UninstConfig := RemoveBackslashUnlessRoot(Lines[4]);
+  UninstFiles := Lines[5] = 'delete';
+  { only ever the plugin's own config folder }
+  Want := '\obs-studio\plugin_config\mapcover';
+  if UninstFiles and ((Length(UninstConfig) <= Length(Want)) or
+     (Lowercase(Copy(UninstConfig, Length(UninstConfig) - Length(Want) + 1, Length(Want))) <> Want)) then
+  begin
+    Log('uninstall: ' + UninstConfig + ' isn''t the plugin''s config folder: keeping it');
+    UninstFiles := False;
+  end;
+  Result := StrToIntDef(UninstPid, 0) > 0;
+  Log('uninstall: for OBS ' + UninstPid + ', its files: ' + Lines[5]);
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  I: Integer;
+begin
+  if ExpandConstant('{param:MAPCOVERUNINSTALL|}') <> '' then
+  begin
+    { The plugin started this: only with its task, and only silently }
+    Result := UninstallSilent() and ReadUninstallTask(ExpandConstant('{param:MAPCOVERUNINSTALL|}'));
+    if not Result then Exit;
+    UninstMode := True;
+    { Windows gave permission (this runs elevated): now OBS may close }
+    if not SaveStringToFile(UninstReady, 'ok', False) then
+      Log('uninstall: couldn''t write ' + UninstReady);
+    Result := False;
+    for I := 1 to 480 do
+    begin
+      if FileExists(UninstCancel) then
+      begin
+        Log('uninstall: called off in OBS');
+        Exit;
+      end;
+      if not PidRunning(UninstPid) and not (ObsRunning() and PluginInUse()) then
+      begin
+        Log('uninstall: OBS is closed');
+        Result := True;
+        Exit;
+      end;
+      Sleep(250);
+    end;
+    Log('uninstall: OBS didn''t close');
+    Exit;
+  end;
   if UninstallSilent() then
     Result := not ObsRunning()
   else
     Result := WaitForObsClosed();
+end;
+
+{ Uninstall mode, when the streamer asked: the plugin's config folder (its pictures, the minimap
+  pictures) goes too }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usPostUninstall) and UninstMode and UninstFiles and DirExists(UninstConfig) then
+  begin
+    if DelTree(UninstConfig, True, True, True) then
+      Log('uninstall: deleted ' + UninstConfig)
+    else
+      Log('uninstall: couldn''t delete all of ' + UninstConfig);
+  end;
 end;

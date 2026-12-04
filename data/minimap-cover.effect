@@ -145,6 +145,8 @@ VertData VSDefault(VertData v_in)
 #define GN_SPAN 0.92
 #define TH_SCALE 300.0   // theta and ln sigma are solved scaled up, so the 4x4 system is well conditioned
 #define Q_GOOD 0.42      // the map matches at least this well: locked
+#define Q_KEEP 0.30      // ... and once locked, this well to stay locked (a wall the grey of the map
+                         // behind the minimap makes its see-through parts look like map)
 
 // ---------------------------------------------------------------- basic helpers
 
@@ -823,7 +825,7 @@ float4 PSGNSolve(VertData v_in) : TARGET
 	}
 	float4 st = state_tex.Sample(pt, float2(0.5, 0.5));
 	bool on = st.r > 0.5 && st.g < 0.01;
-	bool good = on && ok && q > Q_GOOD;
+	bool good = on && ok && q > (f2.x > 0.5 ? Q_KEEP : Q_GOOD);
 	float idt = 1.0 / max(dt, 1e-3);
 	if (good) {
 		if (f2.x < 0.01) {

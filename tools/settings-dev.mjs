@@ -59,6 +59,7 @@ const sources = [
 ];
 
 const images = new Map();   // filter uuid -> { bytes, type } (POST image)
+const uninst = { phase: 'idle', gone: false };   // the fake Uninstall (see self-update below)
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 function body(req) {
 	return new Promise((res) => { let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => res(b)); });
@@ -122,8 +123,21 @@ createServer(async (req, res) => {
 		return json({ error: 'unknown action' }, 400);
 	}
 	if (u.pathname === '/settings/api/self-update') {
-		if (sc !== 'update') return json({ current: '0.1.0', latest: '0.1.0', available: false, checked: true, phase: 'idle', progress: 0, blocked: '', manual: false, page_url: 'https://sindruid.com/streamtools/valorant-map-cover', ready: true });
-		return json({ current: '0.1.0', latest: '0.2.0', available: true, checked: true, bytes: 2400000, phase: 'idle', progress: 0, error: '', hint: '', blocked: '', manual: false, page_url: 'https://sindruid.com/streamtools/valorant-map-cover', updated_from: '', failed_to: '', ready: true });
+		// the Uninstall dialog (data/update/uninstall.js): the prompt, then OBS "closes" for good
+		const U = { u_phase: uninst.phase, u_error: '', u_hint: '', u_blocked: '', folder: 'C:\ProgramData\obs-studio\plugins\mapcover',
+			config_folder: 'C:\Users\you\AppData\Roaming\obs-studio\plugin_config\mapcover' };
+		if (uninst.gone) { req.socket.destroy(); return; }
+		const what = u.searchParams.get('do');
+		if (req.method === 'POST' && what === 'uninstall') {
+			const scenes = u.searchParams.get('scenes') === '1';
+			const step = (phase, ms) => new Promise((r) => setTimeout(() => { uninst.phase = phase; r(); }, ms));
+			uninst.phase = 'permission';
+			step(scenes ? 'cleaning' : 'closing', 2500).then(() => (scenes ? step('closing', 1200) : null)).then(() => setTimeout(() => { uninst.gone = true; }, 2500));
+			return json({ ok: true });
+		}
+		if (req.method === 'POST') return json({ ok: true });
+		if (sc !== 'update') return json({ current: '0.1.0', latest: '0.1.0', available: false, checked: true, phase: 'idle', progress: 0, blocked: '', manual: false, page_url: 'https://sindruid.com/streamtools/valorant-map-cover', ready: true, ...U });
+		return json({ current: '0.1.0', latest: '0.2.0', available: true, checked: true, bytes: 2400000, phase: 'idle', progress: 0, error: '', hint: '', blocked: '', manual: false, page_url: 'https://sindruid.com/streamtools/valorant-map-cover', updated_from: '', failed_to: '', ready: true, ...U });
 	}
 	const m = u.pathname.match(/^\/(settings|update)\/([a-z.]*)$/);
 	if (m) {

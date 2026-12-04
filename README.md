@@ -83,6 +83,15 @@ The build is based on [obs-plugintemplate](https://github.com/obsproject/obs-plu
 - `node tools/settings-dev.mjs 8790`, then open `http://127.0.0.1:8790/settings/?k=found`, serves the page with a fake OBS.
 - In a real OBS, set the environment variable `MAPCOVER_PAGES` to this `data/` folder before starting it. OBS then serves the page from there (edit, then reload) and starts the server at once.
 - `MAPCOVER_BACKEND` points the Update card at another server, for testing it.
+- `MAPCOVER_SETUP_DIR` makes a test install (`/DTest=1 /DTestDir=...` in `mapcover.iss`) count as installed by Setup, for testing the Update card and Uninstall in a portable OBS.
+
+## Uninstalling from inside OBS
+
+The settings page's footer has **Uninstall…**, and so does the page shown before there's a filter (`data/update/uninstall.js`, also in `src/updater.cpp`). The dialog offers to take Map Cover's filters off every source in every scene collection, and to delete its config folder (your pictures, the minimap pictures).
+
+The plugin starts the uninstaller Windows' "Installed apps" uses, in uninstall mode (`/MAPCOVERUNINSTALL=<uninstall.txt>`, see the top of `mapcover.iss`). Once Windows gives permission, the plugin takes the filters off if asked: live in the open collection, and in the other collections' files, each keeping a `.bak`. It then starts a small hidden script that reopens OBS once `mapcover.dll` is gone, and closes OBS. (The uninstaller runs elevated, so it can't open OBS as the user.) The uninstaller waits for OBS to be gone and removes Map Cover.
+
+It refuses while OBS is live, recording and so on. A copy installed by hand gets told which folder to delete. Its files are in `%TEMP%\mapcover-uninstall\`.
 
 ## Releasing
 

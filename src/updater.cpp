@@ -2,6 +2,7 @@
 // without the sign-in: Map Cover is a free download.
 #include "updater.hpp"
 #include "net.hpp"
+#include "cover.hpp"
 #include "settings.hpp"
 #include "util.hpp"
 
@@ -23,6 +24,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -43,10 +45,11 @@ const double PAGE_RECENT_S = 180;         // a page that asked this recently cou
 const double PERMISSION_WAIT_S = 10 * 60; // for the Windows prompt to be answered
 const char *HANDOFF_FILE = "update-handoff.json";
 const char *MAGIC = "MAPCOVER-UPDATE-1"; // the first line of update.txt (tools/installer/mapcover.iss reads it)
+const char *UNINSTALL_MAGIC = "MAPCOVER-UNINSTALL-1"; // ... and of uninstall.txt
 
 std::mutex mu;
 std::condition_variable cv;
-std::thread checker, worker;
+std::thread checker, worker, u_worker;
 std::atomic<bool> stopping{false}, started{false};
 bool want_check = false;
 
@@ -73,7 +76,10 @@ Handoff handoff;
 std::string updated_from, failed_to;
 bool reopen = false;
 
-bool manual = false; // not the installed copy in %ProgramData%: no one-click update
+bool manual = false; // not the installed copy in %ProgramData%: no one-click update or uninstall
+
+// uninstalling, from the settings page: idle, permission, cleaning, closing, error
+std::string u_phase = "idle", u_error, u_hint;
 std::atomic<bool> ready{false};
 std::atomic<bool> streaming{false}, recording{false}, replaying{false}, vcam{false}, starting{false};
 std::atomic<void *> main_window{nullptr};
@@ -141,15 +147,51 @@ std::wstring full_lower(const std::wstring &p)
 
 // The installer puts the plugin in %ProgramData%\obs-studio\plugins\mapcover. A copy anywhere else
 // (unzipped by hand, a portable OBS) would end up loaded twice, so that one gets a link instead.
-bool installed_by_setup()
+// %ProgramData%\obs-studio\plugins\mapcover, where Setup installs it ("" if Windows won't say where
+// ProgramData is), or MAPCOVER_SETUP_DIR while testing (a test install, tools/installer/mapcover.iss)
+std::wstring setup_dir()
 {
+	const char *test = getenv("MAPCOVER_SETUP_DIR");
+	if (test && *test)
+		return widen(test);
 	PWSTR pd = nullptr;
 	if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &pd)))
-		return false;
-	std::wstring want = full_lower(std::wstring(pd) + L"\\obs-studio\\plugins\\mapcover\\mapcover.dll");
+		return L"";
+	std::wstring dir = std::wstring(pd) + L"\\obs-studio\\plugins\\mapcover";
 	CoTaskMemFree(pd);
-	std::wstring have = module_dll();
-	return !have.empty() && full_lower(have) == want;
+	return dir;
+}
+
+bool installed_by_setup()
+{
+	std::wstring dir = setup_dir(), have = module_dll();
+	return !dir.empty() && !have.empty() && full_lower(have) == full_lower(dir + L"\\mapcover.dll");
+}
+
+// The folder this copy of Map Cover is in: what to delete to remove one installed by hand
+std::wstring plugin_dir()
+{
+	std::wstring d = module_dll();
+	d = d.substr(0, d.find_last_of(L"\\/"));
+	std::wstring low = full_lower(d);
+	const std::wstring legacy = L"\\bin\\64bit"; // (the older layout: mapcover\bin\64bit\mapcover.dll)
+	if (low.size() > legacy.size() && low.compare(low.size() - legacy.size(), legacy.size(), legacy) == 0)
+		d = d.substr(0, d.size() - legacy.size());
+	return d;
+}
+
+// The plugin's own folder in OBS's config (its pictures and the minimap pictures it downloaded), in
+// full: a portable OBS names it from its own folder (..\..\config\...), and the uninstaller isn't there
+std::string config_dir()
+{
+	std::wstring rel = widen(config_path(""));
+	wchar_t buf[MAX_PATH * 2];
+	DWORD n = GetFullPathNameW(rel.c_str(), (DWORD)(sizeof buf / sizeof buf[0]), buf, nullptr);
+	std::string d = narrow(n ? std::wstring(buf, n) : rel);
+	std::replace(d.begin(), d.end(), '/', '\\');
+	while (!d.empty() && d.back() == '\\')
+		d.pop_back();
+	return d;
 }
 
 std::wstring obs_exe()
@@ -260,11 +302,11 @@ std::wstring relaunch_args()
 	return out;
 }
 
-std::wstring work_dir()
+std::wstring work_dir(const wchar_t *name = L"mapcover-update")
 {
 	wchar_t buf[MAX_PATH + 2];
 	DWORD n = GetTempPathW((DWORD)(sizeof buf / sizeof buf[0]), buf);
-	std::wstring d = (n ? std::wstring(buf, n) : L"C:\\Windows\\Temp\\") + L"mapcover-update\\";
+	std::wstring d = (n ? std::wstring(buf, n) : L"C:\\Windows\\Temp\\") + name + L"\\";
 	CreateDirectoryW(d.c_str(), nullptr);
 	return d;
 }
@@ -365,30 +407,32 @@ void checker_loop()
 
 // ------------------------------------------------------------------ the card's state
 
-std::string blocked_reason()
+// Why OBS can't close for an update (or, `uninstalling`, to remove Map Cover) right now ("": it can)
+std::string blocked_reason(bool uninstalling = false)
 {
+	std::string doing = uninstalling ? "uninstalling" : "updating";
 	if (streaming || starting)
-		return "You're live. Stop the stream first: updating closes OBS for a moment.";
+		return "You're live. Stop the stream first: " + doing + " closes OBS for a moment.";
 	if (recording)
-		return "OBS is recording. Stop the recording first: updating closes OBS for a moment.";
+		return "OBS is recording. Stop the recording first: " + doing + " closes OBS for a moment.";
 	if (replaying)
-		return "The replay buffer is running. Stop it first: updating closes OBS for a moment.";
+		return "The replay buffer is running. Stop it first: " + doing + " closes OBS for a moment.";
 	if (vcam)
-		return "The virtual camera is on. Stop it first: updating closes OBS for a moment.";
+		return "The virtual camera is on. Stop it first: " + doing + " closes OBS for a moment.";
 	if (another_obs_open())
 		return "A second OBS with Map Cover is running, maybe hidden in the system tray (by the clock) or only in Task Manager. "
-		       "Close that one (right-click its tray icon, then Exit), then click Update again.";
+		       "Close that one (right-click its tray icon, then Exit), then try again.";
 	return "";
 }
 
 bool busy_phase(const std::string &p)
 {
-	return p == "downloading" || p == "verifying" || p == "permission" || p == "closing";
+	return p == "downloading" || p == "verifying" || p == "permission" || p == "cleaning" || p == "closing";
 }
 
 std::string status_json()
 {
-	std::string blocked = blocked_reason();
+	std::string blocked = blocked_reason(), u_blocked = blocked_reason(true);
 	Data d = data_new();
 	std::lock_guard<std::mutex> g(mu);
 	obs_data_set_string(d.get(), "current", PLUGIN_VERSION);
@@ -402,6 +446,12 @@ std::string status_json()
 	obs_data_set_string(d.get(), "hint", hint.c_str());
 	obs_data_set_string(d.get(), "blocked", blocked.c_str());
 	obs_data_set_bool(d.get(), "manual", manual);
+	obs_data_set_string(d.get(), "u_phase", u_phase.c_str());
+	obs_data_set_string(d.get(), "u_error", u_error.c_str());
+	obs_data_set_string(d.get(), "u_hint", u_hint.c_str());
+	obs_data_set_string(d.get(), "u_blocked", u_blocked.c_str());
+	obs_data_set_string(d.get(), "folder", narrow(manual ? plugin_dir() : setup_dir()).c_str());
+	obs_data_set_string(d.get(), "config_folder", config_dir().c_str());
 	obs_data_set_string(d.get(), "page_url", page_url.c_str());
 	obs_data_set_string(d.get(), "updated_from", updated_from.c_str());
 	obs_data_set_string(d.get(), "failed_to", failed_to.c_str());
@@ -488,6 +538,93 @@ void bring_forward(void *)
 		AttachThreadInput(me, them, FALSE);
 }
 
+// Starts `exe` (Setup, or the uninstaller) and waits for it to write `ready_file`, which it does once
+// Windows gave it permission. Until then nothing has changed. -> its process (close it), or nullptr
+// (after `fail_fn`, unless OBS is closing anyway: then the installer carries on once it is gone)
+HANDLE start_with_permission(const std::wstring &exe, const std::wstring &params, const std::wstring &dir,
+			     const std::wstring &ready_file, const std::wstring &cancel_file, bool uninstalling,
+			     const std::function<void(const std::string &)> &fail_fn)
+{
+	const char *job = uninstalling ? "uninstall" : "update";
+	obs_queue_task(OBS_TASK_UI, bring_forward, nullptr, false);
+	sleep_unless_stopping(250);
+	SHELLEXECUTEINFOW sei{};
+	sei.cbSize = sizeof sei;
+	sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+	sei.hwnd = (HWND)main_window.load();
+	sei.lpVerb = L"open";
+	sei.lpFile = exe.c_str();
+	sei.lpParameters = params.c_str();
+	sei.lpDirectory = dir.c_str();
+	sei.nShow = SW_SHOWNORMAL;
+	if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+		DWORD e = GetLastError();
+		if (e == ERROR_CANCELLED)
+			fail_fn("Windows didn't get permission, so nothing changed.");
+		else
+			fail_fn(std::string("Couldn't start the ") + (uninstalling ? "uninstaller" : "installer") +
+				" (Windows error " + std::to_string(e) + "). Nothing changed.");
+		return nullptr;
+	}
+	AllowSetForegroundWindow(GetProcessId(sei.hProcess));
+	info("%s: %s started, waiting for permission", job, uninstalling ? "uninstaller" : "installer");
+
+	bool have_permission = false;
+	for (double t0 = now_s(); !stopping && now_s() - t0 < PERMISSION_WAIT_S;) {
+		if (GetFileAttributesW(ready_file.c_str()) != INVALID_FILE_ATTRIBUTES) {
+			have_permission = true;
+			break;
+		}
+		if (WaitForSingleObject(sei.hProcess, 150) == WAIT_OBJECT_0) {
+			DWORD code = 0;
+			GetExitCodeProcess(sei.hProcess, &code);
+			CloseHandle(sei.hProcess);
+			info("%s: it ended before it had permission (exit code %lu)", job, code);
+			fail_fn("Windows didn't get permission, so nothing changed. Try again.");
+			return nullptr;
+		}
+	}
+	if (stopping) {
+		CloseHandle(sei.hProcess);
+		return nullptr;
+	}
+	const char *off = uninstalling ? "Map Cover wasn't uninstalled" : "The update was called off";
+	std::string why = have_permission ? blocked_reason(uninstalling) : ""; // (a stream may have started meanwhile)
+	if (!have_permission || !why.empty()) {
+		os_quick_write_utf8_file(narrow(cancel_file).c_str(), "x", 1, false);
+		CloseHandle(sei.hProcess);
+		fail_fn(!have_permission ? std::string("Nobody answered the Windows prompt. ") + off + "; nothing changed."
+					 : why + " " + off + "; nothing changed.");
+		return nullptr;
+	}
+	return sei.hProcess;
+}
+
+// Closes OBS the normal way (it saves the scenes): again every few seconds, because OBS ignores it
+// while one of its own dialogs (Settings) is open. -> false if `proc`, which waits for OBS to be
+// gone, gave up first. Closes `proc`.
+bool close_obs(HANDLE proc, const std::string &no_window_hint, const std::function<void(const std::string &)> &set_hint)
+{
+	sleep_unless_stopping(1500); // (the pages see "closing" first)
+	double t0 = now_s(), posted = -1e9;
+	while (!stopping) {
+		HWND w = (HWND)main_window.load();
+		if (now_s() - posted > 4) {
+			if (w)
+				PostMessageW(w, WM_CLOSE, 0, 0);
+			posted = now_s();
+		}
+		if (now_s() - t0 > 6)
+			set_hint(w ? "If OBS is showing a window (like Settings), close it so OBS can close." : no_window_hint);
+		if (WaitForSingleObject(proc, 200) == WAIT_OBJECT_0) {
+			CloseHandle(proc);
+			return false;
+		}
+	}
+	CloseHandle(proc);
+	return true;
+}
+
 void install()
 {
 	check_now(); // what's newest right now (and its SHA-256)
@@ -552,92 +689,251 @@ void install()
 		return fail("Couldn't prepare the update (no room in the temp folder?).");
 
 	set_phase("permission");
-	obs_queue_task(OBS_TASK_UI, bring_forward, nullptr, false);
-	sleep_unless_stopping(250);
 	std::wstring params = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- \"/LOG=" + dir +
 			      L"setup.log\" \"/MAPCOVERUPDATE=" + task + L"\"";
-	SHELLEXECUTEINFOW sei{};
-	sei.cbSize = sizeof sei;
-	sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-	sei.hwnd = (HWND)main_window.load();
-	sei.lpVerb = L"open";
-	sei.lpFile = exe.c_str();
-	sei.lpParameters = params.c_str();
-	sei.lpDirectory = dir.c_str();
-	sei.nShow = SW_SHOWNORMAL;
-	if (!ShellExecuteExW(&sei) || !sei.hProcess) {
-		DWORD e = GetLastError();
-		if (e == ERROR_CANCELLED)
-			return fail("Windows didn't get permission, so nothing changed.");
-		return fail("Couldn't start the installer (Windows error " + std::to_string(e) + "). Nothing changed.");
-	}
-	AllowSetForegroundWindow(GetProcessId(sei.hProcess));
-	info("update: installer started, waiting for permission");
-
-	// The installer, elevated, writes `ready` once Windows said yes. Until then nothing has changed.
-	bool have_permission = false;
-	for (double t0 = now_s(); !stopping && now_s() - t0 < PERMISSION_WAIT_S;) {
-		if (GetFileAttributesW(ready_file.c_str()) != INVALID_FILE_ATTRIBUTES) {
-			have_permission = true;
-			break;
-		}
-		if (WaitForSingleObject(sei.hProcess, 150) == WAIT_OBJECT_0) {
-			DWORD code = 0;
-			GetExitCodeProcess(sei.hProcess, &code);
-			CloseHandle(sei.hProcess);
-			info("update: the installer ended before it had permission (exit code %lu)", code);
-			return fail("Windows didn't get permission, so nothing changed. Click Update to try again.");
-		}
-	}
-	if (stopping) { // OBS is closing anyway: the installer carries on once it is gone
-		CloseHandle(sei.hProcess);
+	HANDLE proc = start_with_permission(exe, params, dir, ready_file, cancel_file, false, fail);
+	if (!proc)
 		return;
-	}
-	if (!have_permission) {
-		os_quick_write_utf8_file(narrow(cancel_file).c_str(), "x", 1, false);
-		CloseHandle(sei.hProcess);
-		return fail("Nobody answered the Windows prompt, so the update was called off. Nothing changed.");
-	}
-	why = blocked_reason(); // (a stream may have started meanwhile)
-	if (!why.empty()) {
-		os_quick_write_utf8_file(narrow(cancel_file).c_str(), "x", 1, false);
-		CloseHandle(sei.hProcess);
-		return fail(why + " The update was called off; nothing changed.");
-	}
 
 	// Close OBS the normal way (it saves the scenes), with the next OBS told where the pages are.
 	write_handoff(ver);
 	set_phase("closing");
 	info("update: closing OBS for the installer");
-	sleep_unless_stopping(1500); // (the pages see "closing" first)
-	double t0 = now_s(), posted = -1e9;
-	while (!stopping) {
-		HWND w = (HWND)main_window.load();
-		// again every few seconds: OBS ignores it while one of its own dialogs (Settings) is open
-		if (now_s() - posted > 4) {
-			if (w)
-				PostMessageW(w, WM_CLOSE, 0, 0);
-			posted = now_s();
-		}
-		if (now_s() - t0 > 6) {
+	bool closed = close_obs(
+		proc, "Close OBS yourself (File, then Exit): the update installs once it's closed.",
+		[](const std::string &h) {
 			std::lock_guard<std::mutex> g(mu);
-			hint = w ? "If OBS is showing a window (like Settings), close it so OBS can close."
-				 : "Close OBS yourself (File, then Exit): the update installs once it's closed.";
-		}
-		if (WaitForSingleObject(sei.hProcess, 200) == WAIT_OBJECT_0) {
-			// the installer gave up waiting for OBS (2 minutes) and installed nothing
-			CloseHandle(sei.hProcess);
-			drop_handoff();
-			return fail("OBS didn't close, so the update was called off. Nothing changed.");
-		}
+			hint = h;
+		});
+	if (!closed) { // the installer gave up waiting for OBS (2 minutes) and installed nothing
+		drop_handoff();
+		return fail("OBS didn't close, so the update was called off. Nothing changed.");
 	}
-	CloseHandle(sei.hProcess);
 }
 
 void run_install()
 {
 	HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 	install();
+	if (SUCCEEDED(co))
+		CoUninitialize();
+}
+
+// ------------------------------------------------------------------ uninstalling
+
+void u_set(const std::string &p, const std::string &h = "")
+{
+	std::lock_guard<std::mutex> g(mu);
+	u_phase = p;
+	u_hint = h;
+}
+
+void u_fail(const std::string &msg)
+{
+	warn("uninstall: %s", msg.c_str());
+	std::lock_guard<std::mutex> g(mu);
+	u_phase = "error";
+	u_error = msg;
+	u_hint.clear();
+}
+
+// OBS's scene collections: obs-studio\basic\scenes, beside plugin_config ("" if it can't tell)
+std::string scenes_dir()
+{
+	std::string conf = config_dir(); // ...\obs-studio\plugin_config\mapcover
+	size_t cut = conf.find_last_of('\\');
+	cut = cut == std::string::npos || cut == 0 ? std::string::npos : conf.find_last_of('\\', cut - 1);
+	return cut == std::string::npos ? "" : conf.substr(0, cut) + "\\basic\\scenes";
+}
+
+// Takes the Map Cover filters off every source in the scene collections OBS doesn't have open. (The
+// open one is done live, and OBS saves it when it closes.) Each file it changes keeps a .bak.
+int strip_other_collections(const std::string &open_name)
+{
+	std::string dir = scenes_dir();
+	std::vector<std::string> files;
+	os_dir_t *d = dir.empty() ? nullptr : os_opendir(dir.c_str());
+	if (!d)
+		return 0;
+	while (os_dirent *e = os_readdir(d)) {
+		std::string n = e->d_name;
+		if (!e->directory && n.size() > 5 && lower(n.substr(n.size() - 5)) == ".json")
+			files.push_back(dir + "\\" + n);
+	}
+	os_closedir(d);
+	int total = 0;
+	for (auto &path : files) {
+		Data c(obs_data_create_from_json_file(path.c_str()));
+		if (!c || !obs_data_has_user_value(c.get(), "sources") || str(c.get(), "name") == open_name)
+			continue;
+		int n = 0;
+		for (const char *list : {"sources", "groups"}) {
+			obs_data_array_t *arr = obs_data_get_array(c.get(), list);
+			for (size_t i = 0; arr && i < obs_data_array_count(arr); i++) {
+				Data src(obs_data_array_item(arr, i));
+				obs_data_array_t *fl = obs_data_get_array(src.get(), "filters");
+				if (!fl)
+					continue;
+				obs_data_array_t *keep = obs_data_array_create();
+				size_t count = obs_data_array_count(fl);
+				for (size_t j = 0; j < count; j++) {
+					Data f(obs_data_array_item(fl, j));
+					if (str(f.get(), "id") == filter_id())
+						n++;
+					else
+						obs_data_array_push_back(keep, f.get());
+				}
+				if (obs_data_array_count(keep) != count)
+					obs_data_set_array(src.get(), "filters", keep);
+				obs_data_array_release(keep);
+				obs_data_array_release(fl);
+			}
+			obs_data_array_release(arr);
+		}
+		if (n && obs_data_save_json_pretty_safe(c.get(), path.c_str(), "tmp", "bak")) {
+			info("uninstall: took %d filter(s) off in %s", n, path.c_str());
+			total += n;
+		}
+	}
+	return total;
+}
+
+// (UI thread) the open scene collection's filters, then saved
+void strip_open_collection(void *)
+{
+	int n = 0;
+	for (obs_source_t *f : all_covers()) {
+		if (obs_source_t *parent = obs_filter_get_parent(f)) {
+			obs_source_filter_remove(parent, f);
+			n++;
+		}
+		obs_source_release(f);
+	}
+	if (n)
+		obs_frontend_save();
+	info("uninstall: took %d filter(s) off in the open scene collection", n);
+}
+
+// Text for a .cmd file: % doubled; outside quotes, cmd's special characters escaped. `quoted`: the
+// text goes between quotes.
+std::string cmd_safe(const std::string &s, bool quoted = false)
+{
+	std::string out;
+	for (char c : s) {
+		if (c == '"')
+			quoted = !quoted;
+		if (c == '%')
+			out += '%';
+		else if (!quoted && strchr("&|<>^()", c))
+			out += '^';
+		out += c;
+	}
+	return out;
+}
+
+// The uninstaller runs elevated, so it can't open OBS again as this user. This small script, run
+// hidden as this user, does: once Map Cover's DLL is gone (removed, so OBS is closed), it opens OBS
+// the way it was started. It gives up after about 6 minutes, and deletes itself.
+bool start_reopener(const std::wstring &dir)
+{
+	std::wstring obs = obs_exe(), dll = module_dll();
+	if (obs.empty() || dll.empty())
+		return false;
+	std::wstring obs_dir = obs.substr(0, obs.find_last_of(L"\\/"));
+	std::string script = "@echo off\r\n"
+			     "chcp 65001 >nul\r\n"
+			     "rem Opens OBS again once Valorant Map Cover is uninstalled (from Map Cover's settings page).\r\n"
+			     "set /a n=0\r\n"
+			     ":wait\r\n"
+			     "if not exist \"" + cmd_safe(narrow(dll), true) + "\" goto open\r\n"
+			     "set /a n+=1\r\n"
+			     "if %n% gtr 360 goto end\r\n"
+			     "ping -n 2 127.0.0.1 >nul\r\n"
+			     "goto wait\r\n"
+			     ":open\r\n"
+			     "ping -n 3 127.0.0.1 >nul\r\n"
+			     "start \"\" /D \"" + cmd_safe(narrow(obs_dir), true) + "\" \"" + cmd_safe(narrow(obs), true) + "\" " +
+			     cmd_safe(narrow(relaunch_args())) + "\r\n"
+			     ":end\r\n"
+			     "(goto) 2>nul & del \"%~f0\"\r\n";
+	std::wstring path = dir + L"reopen-obs.cmd";
+	if (!os_quick_write_utf8_file(narrow(path).c_str(), script.c_str(), script.size(), false))
+		return false;
+	wchar_t sys[MAX_PATH];
+	UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+	std::wstring cmd = (n ? std::wstring(sys, n) : L"C:\\Windows\\System32") + L"\\cmd.exe";
+	std::wstring line = L"cmd.exe /d /c \"\"" + path + L"\"\"";
+	STARTUPINFOW si{};
+	si.cb = sizeof si;
+	PROCESS_INFORMATION pi{};
+	if (!CreateProcessW(cmd.c_str(), &line[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+			    nullptr, dir.c_str(), &si, &pi))
+		return false;
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	return true;
+}
+
+// Uninstalls Map Cover with its uninstaller (the one Windows' "Installed apps" runs), in uninstall
+// mode (tools/installer/mapcover.iss): it asks Windows for permission, says so, waits for OBS to be
+// gone and removes Map Cover. `scenes`: first take its filters off every source; `files`: the
+// uninstaller also deletes its config folder (your pictures, the minimap pictures).
+void uninstall(bool scenes, bool files)
+{
+	std::wstring app = setup_dir(), exe = app + L"\\uninstall\\unins000.exe";
+	if (app.empty() || GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES)
+		return u_fail("Map Cover's uninstaller is missing. Remove it in Windows instead: Settings, Apps, Installed apps, "
+			      "Valorant Map Cover (OBS plugin). Or close OBS and delete " + narrow(app) + ".");
+	std::wstring dir = work_dir(L"mapcover-uninstall");
+	clear_dir(dir);
+	// (named for this try: a script from an earlier try may still be waiting)
+	std::wstring tag = std::to_wstring(GetTickCount64());
+	std::wstring ready_file = dir + L"ready-" + tag, cancel_file = dir + L"cancel-" + tag, task = dir + L"uninstall.txt";
+	std::string text = std::string(UNINSTALL_MAGIC) + "\r\n" + std::to_string(GetCurrentProcessId()) + "\r\n" +
+			   narrow(ready_file) + "\r\n" + narrow(cancel_file) + "\r\n" + config_dir() + "\r\n" +
+			   (files ? "delete" : "keep") + "\r\n";
+	if (!os_quick_write_utf8_file(narrow(task).c_str(), text.c_str(), text.size(), true))
+		return u_fail("Couldn't prepare the uninstall (no room in the temp folder?).");
+
+	u_set("permission");
+	info("uninstall: starting the uninstaller (take off the filters: %s, delete the files: %s)", scenes ? "yes" : "no",
+	     files ? "yes" : "no");
+	std::wstring params = L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART \"/LOG=" + dir + L"uninstall.log\" \"/MAPCOVERUNINSTALL=" +
+			      task + L"\"";
+	HANDLE proc = start_with_permission(exe, params, dir, ready_file, cancel_file, true, u_fail);
+	if (!proc)
+		return;
+
+	if (scenes) {
+		u_set("cleaning");
+		char *open = obs_frontend_get_current_scene_collection();
+		std::string open_name = open ? open : "";
+		bfree(open);
+		obs_queue_task(OBS_TASK_UI, strip_open_collection, nullptr, true);
+		if (!open_name.empty()) // (without its name, it can't tell which file is the open one)
+			strip_other_collections(open_name);
+	}
+	if (!start_reopener(dir))
+		warn("uninstall: couldn't start the script that opens OBS again");
+
+	u_set("closing");
+	info("uninstall: closing OBS for the uninstaller");
+	bool closed = close_obs(proc, "Close OBS yourself (File, then Exit): Map Cover is removed once it's closed.",
+				[](const std::string &h) {
+					std::lock_guard<std::mutex> g(mu);
+					u_hint = h;
+				});
+	if (!closed) {
+		os_quick_write_utf8_file(narrow(cancel_file).c_str(), "x", 1, false);
+		u_fail("OBS didn't close, so Map Cover wasn't uninstalled." +
+		       std::string(scenes ? " Its filters are off your sources already." : ""));
+	}
+}
+
+void run_uninstall(bool scenes, bool files)
+{
+	HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	uninstall(scenes, files);
 	if (SUCCEEDED(co))
 		CoUninitialize();
 }
@@ -734,6 +1030,8 @@ void updater_stop()
 		checker.join();
 	if (worker.joinable())
 		worker.join();
+	if (u_worker.joinable())
+		u_worker.join();
 	started = false;
 }
 
@@ -780,18 +1078,59 @@ HttpResp updater_api(const HttpReq &r)
 			phase = "idle";
 			error.clear();
 		}
+		if (u_phase == "error") {
+			u_phase = "idle";
+			u_error.clear();
+		}
 		updated_from.clear();
 		failed_to.clear();
 		return json("{\"ok\":true}");
 	}
-	if (what != "install")
-		return json("{\"error\":\"unknown\"}", 404);
-
 	auto refuse = [](const std::string &msg) {
 		Data d = data_new();
 		obs_data_set_string(d.get(), "error", msg.c_str());
 		return json(obs_data_get_json(d.get()), 409);
 	};
+	if (what == "open_folder") { // (a copy installed by hand: the folder to delete)
+		std::wstring dir = plugin_dir();
+		if (dir.empty() || (INT_PTR)ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL) <= 32)
+			return refuse("Couldn't open the folder.");
+		return json("{\"ok\":true}");
+	}
+	if (what == "uninstall") {
+		std::string why = blocked_reason(true);
+		if (!why.empty())
+			return refuse(why);
+		bool scenes = r.q("scenes") == "1", files = r.q("files") == "1";
+		std::thread old;
+		{
+			std::lock_guard<std::mutex> g(mu);
+			if (stopping)
+				return refuse("OBS is closing.");
+			if (busy_phase(u_phase))
+				return json("{\"ok\":true}"); // (clicked twice)
+			if (busy_phase(phase))
+				return refuse("Map Cover is updating. Try again once that's done.");
+			if (manual)
+				return refuse("This copy of Map Cover was installed by hand. Close OBS and delete its folder instead.");
+			u_phase = "permission";
+			u_error.clear();
+			u_hint.clear();
+			old = std::move(u_worker);
+		}
+		if (old.joinable())
+			old.join();
+		std::lock_guard<std::mutex> g(mu);
+		if (stopping) {
+			u_phase = "idle";
+			return refuse("OBS is closing.");
+		}
+		u_worker = std::thread(run_uninstall, scenes, files);
+		return json("{\"ok\":true}");
+	}
+	if (what != "install")
+		return json("{\"error\":\"unknown\"}", 404);
+
 	std::string why = blocked_reason();
 	if (!why.empty())
 		return refuse(why);
@@ -800,6 +1139,8 @@ HttpResp updater_api(const HttpReq &r)
 		std::lock_guard<std::mutex> g(mu);
 		if (stopping)
 			return refuse("OBS is closing.");
+		if (busy_phase(u_phase))
+			return refuse("Map Cover is being uninstalled.");
 		if (busy_phase(phase))
 			return json("{\"ok\":true}"); // (already updating: clicked twice, or from the other page)
 		if (manual)

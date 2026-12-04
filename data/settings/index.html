@@ -102,6 +102,7 @@
 			<span class="grow"></span>
 			<span id="version" class="muted small"></span>
 			<a class="muted small" href="https://sindruid.com/streamtools/valorant-map-cover" target="_blank" rel="noopener">Valorant Map Cover on sindruid.com ↗</a>
+			<button type="button" class="ghost small" data-uninstall>Uninstall…</button>
 		</footer>
 	</section>
 </main>
@@ -119,12 +120,14 @@
 		<p class="muted">Map Cover is a filter. It works on any source that shows the whole game screen: a Game Capture, a Window Capture, a Display Capture, a capture card or a recording. Pick yours below. It starts on the Slight blend preset, and you can change everything afterwards.</p>
 		<div id="sourceList" class="source-list"></div>
 		<p class="muted small">Not listed? Add a Game Capture of Valorant in OBS first (or a Display Capture of the screen Valorant runs on), then come back. This page notices.</p>
+		<p class="muted small empty-uninstall"><button type="button" class="ghost small" data-uninstall>Uninstall Map Cover…</button></p>
 	</div>
 </main>
 
 <div id="toast" class="toast" role="status" hidden></div>
 
 <script src="/update/update.js"></script>
+<script src="/update/uninstall.js"></script>
 <script src="settings.js"></script>
 </body>
 </html>
