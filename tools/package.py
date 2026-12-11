@@ -18,6 +18,7 @@ The zip is for installing by hand (its README.txt says how):
 
     README.txt, LICENSE.txt, SOURCE.txt          (tools/zip/, LICENSE)
     mapcover/mapcover.dll  (+ mapcover.pdb)      the build
+    mapcover/bin/64bit/mapcover.dll  (+ .pdb)    the same, for OBS 32
     mapcover/data/...                            data/ (the shader, locale, the settings and update pages)
 
 Stdlib only.
@@ -122,9 +123,14 @@ def stage(root, dll, pdb, texts):
         shutil.rmtree(root)
     dest = os.path.join(root, "mapcover")
     os.makedirs(dest)
-    shutil.copy2(dll, os.path.join(dest, "mapcover.dll"))
-    if pdb:
-        shutil.copy2(pdb, os.path.join(dest, "mapcover.pdb"))
+    # OBS 33 loads mapcover/mapcover.dll; OBS 32 only looks in mapcover/bin/64bit/ (both use data/).
+    # OBS 33 skips the bin/64bit copy once it has the other, so one install works on both.
+    legacy = os.path.join(dest, "bin", "64bit")
+    os.makedirs(legacy)
+    for d in (dest, legacy):
+        shutil.copy2(dll, os.path.join(d, "mapcover.dll"))
+        if pdb:
+            shutil.copy2(pdb, os.path.join(d, "mapcover.pdb"))
     count = 0
     for base, dirs, files in os.walk(DATA):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))

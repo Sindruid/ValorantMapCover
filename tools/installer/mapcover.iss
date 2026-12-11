@@ -93,7 +93,7 @@ SetupWindowTitle=Valorant Map Cover Setup
 UninstallAppTitle=Remove Valorant Map Cover
 UninstallAppFullTitle=Remove Valorant Map Cover
 WelcomeLabel1=Install Valorant Map Cover
-WelcomeLabel2=Valorant Map Cover is an OBS filter that hides Valorant's minimap on your stream: your teammates, their vision cones, or all of it. It finds the minimap by itself.%n%nIt needs OBS Studio 33 or newer.%n%nYour settings stay if you're updating.
+WelcomeLabel2=Valorant Map Cover is an OBS filter that hides Valorant's minimap on your stream: your teammates, their vision cones, or all of it. It finds the minimap by itself.%n%nIt needs OBS Studio 32 or newer.%n%nYour settings stay if you're updating.
 FinishedHeadingLabel=Valorant Map Cover is installed
 FinishedLabelNoIcons=Next, in OBS: Tools, then Valorant Map Cover: Settings. The page that opens adds it to the source that shows Valorant.
 FinishedLabel=Next, in OBS: Tools, then Valorant Map Cover: Settings. The page that opens adds it to the source that shows Valorant.
@@ -103,7 +103,8 @@ ConfirmUninstall=Remove Valorant Map Cover from OBS?%n%nYour scenes keep its set
 UninstalledAll=Valorant Map Cover was removed.
 
 [InstallDelete]
-; Files a previous version left behind (and the bin\64bit layout OBS 33 calls "Legacy").
+; Files a previous version left behind. [Files] puts the DLL back in both places: OBS 33
+; loads {app}\<name>.dll, OBS 32 only looks in bin\64bit (OBS 33 then skips that copy).
 ; data\ is replaced whole; the settings are in the scene collections, untouched.
 Type: filesandordirs; Name: "{app}\data"
 Type: filesandordirs; Name: "{app}\bin"
@@ -294,16 +295,16 @@ begin
   if ObsPath = '' then
   begin
     Result := WizardSilent() or (TaskDialogMsgBox('OBS Studio wasn''t found',
-        'Valorant Map Cover needs OBS Studio 33 or newer, from obsproject.com.' + #13#10#13#10 +
+        'Valorant Map Cover needs OBS Studio 32 or newer, from obsproject.com.' + #13#10#13#10 +
         'If OBS is installed somewhere else (through Steam, for example), click Install anyway.',
         mbConfirmation, MB_OKCANCEL, ['Install anyway', 'Cancel'], 0) = IDOK);
   end
   else if GetVersionNumbers(ObsPath, Ms, Ls) then
   begin
     Major := Ms shr 16;
-    if Major < 33 then
+    if Major < 32 then
       Result := WizardSilent() or (TaskDialogMsgBox('OBS needs an update',
-          'Valorant Map Cover needs OBS Studio 33 or newer, and this PC has OBS ' + IntToStr(Major) + '.' + #13#10#13#10 +
+          'Valorant Map Cover needs OBS Studio 32 or newer, and this PC has OBS ' + IntToStr(Major) + '.' + #13#10#13#10 +
           'To update it, open OBS and click Help, then Check For Updates. You can install Valorant Map Cover now and update OBS after.',
           mbConfirmation, MB_OKCANCEL, ['Install anyway', 'Cancel'], 0) = IDOK);
   end;

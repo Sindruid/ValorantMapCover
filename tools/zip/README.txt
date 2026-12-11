@@ -5,7 +5,7 @@ An OBS filter that hides Valorant's minimap on your stream: a clean map (no team
 cones; you stay), or all of it, so viewers can't use your stream to see where your team is. It finds
 the minimap by itself and follows it if you change its size or position in Valorant's settings.
 
-Needs: OBS Studio 33 or newer on Windows 10 or 11.
+Needs: OBS Studio 32 or newer on Windows 10 or 11.
 
 The easy way to install it is the installer from https://sindruid.com/streamtools/valorant-map-cover
 This zip is for installing it by hand.

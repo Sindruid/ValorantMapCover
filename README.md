@@ -12,7 +12,7 @@ It adds:
 - **Tools → Valorant Map Cover: Settings**: a page in your browser with every setting, presets, a live before/after preview and the Update card. The filter's own properties have a button that opens it too.
 - A hotkey, **Valorant Map Cover: on / off**, that turns every cover on or off.
 
-Needs OBS Studio 33 or newer on Windows 10 or 11.
+Needs OBS Studio 32 or newer on Windows 10 or 11.
 
 ## The layers
 
@@ -74,7 +74,7 @@ cmake --preset windows-x64
 cmake --build --preset windows-x64
 ```
 
-The build is based on [obs-plugintemplate](https://github.com/obsproject/obs-plugintemplate), with only its Windows parts kept. `cmake/windows/helpers.cmake` installs `mapcover.dll` straight into `mapcover/` instead of `mapcover/bin/64bit/`, which OBS 33 marks as legacy.
+The build is based on [obs-plugintemplate](https://github.com/obsproject/obs-plugintemplate), with only its Windows parts kept. `cmake/windows/helpers.cmake` installs `mapcover.dll` straight into `mapcover/`, the layout OBS 33 loads. `tools/package.py` also puts a copy in `mapcover/bin/64bit/`, the only place OBS 32 looks; OBS 33 skips that copy (it calls the layout legacy).
 
 `-DMAPCOVER_TEST_ID=ON` builds it under its own filter id (`sindruid_minimap_cover_test`), hotkey and menu names ("(plugin test)"), so a development build never touches your real filters' settings. `package.py` refuses to ship that build.
 

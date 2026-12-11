@@ -22,7 +22,8 @@ function(set_target_properties_plugin target)
 
   set_target_properties(${target} PROPERTIES VERSION 0 SOVERSION ${PLUGIN_VERSION})
 
-  # OBS 33+ loads plugins/<name>/<name>.dll with data/ beside it; bin/64bit is "Legacy".
+  # OBS 33+ loads plugins/<name>/<name>.dll with data/ beside it; bin/64bit is "Legacy". OBS 32
+  # only looks in bin/64bit: tools/package.py ships a copy there too.
   install(TARGETS ${target} RUNTIME DESTINATION "${target}" LIBRARY DESTINATION "${target}")
 
   install(
