@@ -1229,7 +1229,11 @@ void tracking_readback(Cover *d)
 // of the expected scale; from the second try at every map on, every other try moves it to 1.45x, 0.69x,
 // 2.1x or 0.48x of the learned zoom, so a zoom far from it (a fresh install, a changed setting) is
 // found within several seconds and then learned, and a try that failed on a bad frame (a flash, a
-// fade) is soon repeated at the learned zoom.
+// fade) is soon repeated at the learned zoom. A search over every map costs about a quarter of a
+// second of one core; once every zoom has been tried at every map (10 tries) and it is still lost (a
+// map not in the catalog yet, another game's round minimap), the tries slow down to one every 2 s,
+// and after two more rounds of zooms to one every 5 s, so it never keeps a core busy. Finding the
+// map, or the tracker finding it by itself, starts over at once a second.
 void acquisition(Cover *d)
 {
 	double now = now_sec();
@@ -1251,7 +1255,7 @@ void acquisition(Cover *d)
 	// Lost: not locked for a second (a flash or the big map only drops it for a moment). A search's
 	// result is used only if the tracker hasn't found the map again by itself meanwhile. One that
 	// comes in while the ring is being re-confirmed after a small refit (rb_on -1) is held until
-	// that's done (up to 2 s): it is still right, and searching again would cost a second or more.
+	// that's done (up to 2 s): it is still right, and searching again would only find it later.
 	bool lost = d->rb_on == 1 && now - d->locked_at > 1.0 && now - d->reset_at > 1.0;
 	if (got && res.ok && d->rb_on == -1) {
 		d->acq_held = res;
@@ -1303,7 +1307,7 @@ void acquisition(Cover *d)
 			}
 		gs_stagesurface_unmap(d->feat_stage);
 		d->acq_tries++;
-		d->next_acq = now + 1.0;
+		d->next_acq = now + (d->acq_tries <= 10 ? 1.0 : d->acq_tries <= 26 ? 2.0 : 5.0);
 		auto job = d->acq_job;
 		{
 			std::lock_guard<std::mutex> g(job->mx);
@@ -1311,6 +1315,8 @@ void acquisition(Cover *d)
 		}
 		decoders++;
 		std::thread([job, req = std::move(req)] {
+			if (const char *dir = getenv("MAPCOVER_DUMP_SEARCH")) // (tools/perf/bench)
+				acquire::dump(dir, req);
 			acquire::Result r = acquire::search(req, &stop_decoding);
 			{
 				std::lock_guard<std::mutex> g(job->mx);

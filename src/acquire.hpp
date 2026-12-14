@@ -31,7 +31,13 @@ struct Result {
 	double score = -1, second = -1; // how well it fits (-1..1); the best other map's
 };
 
-// Can take up to a few seconds over every map. `stop` ends it early.
+// Over every map it takes about a quarter of a second of one core (tools/perf/bench). `stop` ends it
+// early.
 Result search(const Request &req, const std::atomic<bool> *stop);
+
+// For measuring the search (tools/perf/bench): writes the request into `dir` as req-<n>.bin, and each
+// of its maps' shapes as shape-<uuid>.bin the first time. Only when OBS starts with
+// MAPCOVER_DUMP_SEARCH=<dir>.
+void dump(const char *dir, const Request &req);
 
 } // namespace mapcover::acquire
