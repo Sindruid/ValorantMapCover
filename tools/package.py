@@ -226,7 +226,9 @@ def main():
 
     if iscc:
         exe = os.path.join(dist, f"ValorantMapCover-{version}-setup.exe")
-        cmd = [iscc, "/Q", f"/DAppVersion={version}", f"/DStage={root}", f"/DOutDir={dist}"]
+        # (quiet, except in CI: there the log has to show what a failing sign tool printed)
+        quiet = [] if os.environ.get("GITHUB_ACTIONS") else ["/Q"]
+        cmd = [iscc, *quiet, f"/DAppVersion={version}", f"/DStage={root}", f"/DOutDir={dist}"]
         if a.sign:
             cmd += ["/DSignCmd=1", f"/Smapcover={a.sign}"]
         r = subprocess.run(cmd + [INSTALLER])
