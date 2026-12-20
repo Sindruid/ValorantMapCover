@@ -41,13 +41,17 @@
 	};
 
 	let restarted = false;   // OBS stopped answering, and answers again: wait for it to be ready, then reload
+	let bootSeen = '';       // the OBS run this page was loaded from (its "boot"): another one means OBS
+	                         // restarted, even if no poll saw it gone (a hidden tab's timers sleep)
 
 	async function poll(first = false) {
 		clearTimeout(timer);
 		try {
 			const s = await call(first ? { check: '1' } : {});
 			const prev = st;
-			if (gone) restarted = true;
+			const newRun = !!(bootSeen && s.boot && s.boot !== bootSeen);
+			if (!bootSeen) bootSeen = s.boot || '';
+			if (gone || newRun) restarted = true;
 			gone = 0;
 			waitedTooLong = false;
 			st = s;
@@ -436,6 +440,7 @@
 		try {
 			const s = await call({ check: '1' });
 			st = s;
+			bootSeen = s.boot || '';
 			afterReload(s);
 			if (busy(s.phase) && s.phase !== 'downloading' && s.phase !== 'verifying') {
 				mine = true;
@@ -444,13 +449,22 @@
 			}
 			render();
 		} catch {
-			/* the page itself says when OBS can't be reached */
+			// (the page itself says when OBS can't be reached) OBS isn't there yet, or any more: once
+			// it answers, reload, so the page loads what that OBS has
+			gone = Date.now();
 		}
 		schedule();
 		// a sindruid.com check that was due happens soon after the page opens
 		setTimeout(() => { if (!gone && st && !st.checked) poll(); }, 4000);
-		window.addEventListener('focus', () => { if (!busy(st?.phase) && !gone) poll(); });
+		// back to this tab: ask now (a hidden tab's timers may have slept through OBS restarting)
+		const now = () => { if (!document.hidden && !busy(st?.phase)) poll(); };
+		window.addEventListener('focus', now);
+		document.addEventListener('visibilitychange', now);
+		window.addEventListener('pageshow', (e) => { if (e.persisted) now(); });
 	}
+
+	// The page reached OBS again after it couldn't: ask now whether that's another OBS run (then reload).
+	window.MAPCOVER_UPDATE_RECHECK = () => { if (!busy(st?.phase)) poll(); };
 
 	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
 	else boot();

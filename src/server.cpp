@@ -36,6 +36,9 @@ int the_port = 0;
 std::string the_key;
 bool started = false, ok = false;
 const char *SERVER_FILE = "server.json"; // the port and key, for the next OBS
+// Where OBS is (server::set_phase): the settings API answers only while it's up, so a page left
+// open polls "starting" while OBS loads, not filters that aren't there yet or are going away.
+std::atomic<int> phase{(int)server::Phase::Starting};
 
 const size_t MAX_HEAD = 32 * 1024;
 const size_t MAX_SETTINGS_BODY = 64 * 1024;
@@ -194,8 +197,17 @@ HttpResp route(const HttpReq &r)
 	// (serve() checked the key of these before it read a body)
 	if (r.path == "/settings/api/self-update")
 		return updater_api(r);
-	if (r.path.rfind("/settings/api/", 0) == 0)
+	if (r.path.rfind("/settings/api/", 0) == 0) {
+		auto ph = (server::Phase)phase.load();
+		if (ph != server::Phase::Up) {
+			out.status = 503;
+			out.body = ph == server::Phase::Starting    ? "{\"error\":\"starting\"}"
+				   : ph == server::Phase::Switching ? "{\"error\":\"switching\"}"
+								    : "{\"error\":\"closing\"}";
+			return out;
+		}
 		return settings_api(r);
+	}
 	size_t sl = r.path.find('/', 1);
 	if (r.method == "GET" && sl != std::string::npos) {
 		std::string dir = r.path.substr(1, sl - 1), name = r.path.substr(sl + 1);
@@ -447,6 +459,21 @@ void stop()
 bool is_stopping()
 {
 	return stopping.load();
+}
+void start_if_used()
+{
+	// Once the settings page has been opened on this PC (server.json has its key), the server runs
+	// from the start, on the same port with the same key, so a page left open finds OBS again by
+	// itself after OBS restarts or updates. While developing the page (MAPCOVER_PAGES: its folder)
+	// it always runs. Until then nothing listens.
+	const char *dev = getenv("MAPCOVER_PAGES");
+	Data d(obs_data_create_from_json_file_safe(config_path(SERVER_FILE).c_str(), "bak"));
+	if ((dev && *dev) || (d && !str(d.get(), "key").empty()))
+		start();
+}
+void set_phase(Phase p)
+{
+	phase = (int)p;
 }
 int port()
 {

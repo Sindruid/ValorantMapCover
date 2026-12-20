@@ -482,8 +482,11 @@
 		const reachable = !gone;
 		$('banner').hidden = reachable;
 		if (!reachable) {
-			$('banner').textContent = Date.now() - gone > 15000
-				? 'Can’t reach OBS. If it’s closed, open it, then open this page again from OBS: Tools → Valorant Map Cover: Settings.'
+			$('banner').textContent = waitWhy === 'starting' ? 'OBS is starting. Reconnecting…'
+				: waitWhy === 'switching' ? 'Loading the scene collection. Reconnecting…'
+				: waitWhy === 'closing' ? 'OBS is closing. This page reconnects once it’s open again.'
+				: waitWhy === 'key' ? 'This page is out of date. Open it again from OBS: Tools → Valorant Map Cover: Settings.'
+				: Date.now() - gone > 15000 ? 'Can’t reach OBS. This page reconnects by itself once OBS is open.'
 				: 'Can’t reach OBS. Reconnecting…';
 		}
 		if (!st) return;
@@ -745,12 +748,42 @@
 
 	// ------------------------------------------------------------------ talking to OBS
 
+	// The key in this address is an old one (OBS made a new one): ask OBS for this run's, once per
+	// tab (/settings/open sends the page on with it). -> whether the page is on its way there.
+	const REOPENED = 'mapcover-reopened';
+	function reopen() {
+		try {
+			if (sessionStorage.getItem(REOPENED)) return false;
+			sessionStorage.setItem(REOPENED, '1');
+		} catch { return false; }
+		location.replace('/settings/open' + location.hash);
+		return true;
+	}
+
+	let waitWhy = '';   // OBS answers, but isn't ready: "starting" | "switching" | "closing"
+
 	async function refresh() {
+		waitWhy = '';
 		try {
 			const r = await api('state');
-			if (r.status === 403) { gone = gone || Date.now(); render(); return; }
+			if (r.status === 403) { if (reopen()) return; waitWhy = 'key'; gone = gone || Date.now(); render(); return; }
+			if (!r.ok) {   // (503 while OBS starts, loads another scene collection or closes)
+				let j = {};
+				try { j = await r.json(); } catch { /* not json */ }
+				waitWhy = j.error || '';
+				throw new Error(waitWhy || r.statusText);
+			}
 			const s = await r.json();
+			const had = st;
 			st = s;
+			waitWhy = '';
+			try { sessionStorage.removeItem(REOPENED); } catch { /* no storage */ }
+			if (gone) {
+				// back after OBS couldn't be reached: if this page never loaded, load it all now;
+				// else the Update card asks whether it's another OBS run, and reloads if so
+				if (!had) { location.reload(); return; }
+				window.MAPCOVER_UPDATE_RECHECK?.();
+			}
 			gone = 0;
 			// what OBS has now replaces what was changed here, once it's caught up
 			const c = cover();

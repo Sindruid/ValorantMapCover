@@ -64,12 +64,26 @@ static void on_save(obs_data_t *save, bool saving, void *)
 	}
 }
 
+static bool loaded = false; // OBS_FRONTEND_EVENT_FINISHED_LOADING came
+
 static void on_event(enum obs_frontend_event ev, void *)
 {
 	switch (ev) {
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 		updater_loaded();
 		tidy_images();
+		loaded = true;
+		server::set_phase(server::Phase::Up);
+		break;
+	// The settings API waits while another scene collection loads (it lists that collection's
+	// covers). OBS's own first load counts as starting, not as a switch.
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
+		if (loaded)
+			server::set_phase(server::Phase::Switching);
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
+		if (loaded)
+			server::set_phase(server::Phase::Up);
 		break;
 	// the Update card waits while any of these runs: updating closes OBS
 	case OBS_FRONTEND_EVENT_STREAMING_STARTING:
@@ -88,6 +102,7 @@ static void on_event(enum obs_frontend_event ev, void *)
 				       ev == OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTING);
 		break;
 	case OBS_FRONTEND_EVENT_EXIT:
+		server::set_phase(server::Phase::Closing);
 		updater_stop();
 		net_abort();
 		break;
@@ -114,11 +129,9 @@ bool obs_module_load(void)
 	updater_start();
 	obs_frontend_add_event_callback(on_event, nullptr);
 	obs_frontend_add_tools_menu_item(MENU, [](void *) { open_settings(); }, nullptr);
-	// While developing the page (MAPCOVER_PAGES: its folder), the server runs from the start, so a
-	// page left open reconnects after OBS restarts.
-	const char *dev = getenv("MAPCOVER_PAGES");
-	if (dev && *dev)
-		server::start();
+	// Once the settings page has been used on this PC (or while developing it), the server runs
+	// from the start, so a page left open reconnects after OBS restarts or updates.
+	server::start_if_used();
 	info("loaded (version %s), filter id %s", PLUGIN_VERSION, filter_id());
 	return true;
 }

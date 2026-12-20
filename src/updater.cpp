@@ -28,6 +28,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -435,6 +436,19 @@ bool busy_phase(const std::string &p)
 	return p == "downloading" || p == "verifying" || p == "permission" || p == "cleaning" || p == "closing";
 }
 
+// This OBS's run, made up once: an open page that sees another one reloads (update.js), so it
+// always runs this plugin's files and shows this OBS's settings, after a restart or an update.
+const std::string &boot_id()
+{
+	static const std::string id = [] {
+		std::random_device rd; // (the OS's CSPRNG on MSVC)
+		char b[17];
+		snprintf(b, sizeof b, "%08x%08x", (unsigned)rd(), (unsigned)rd());
+		return std::string(b);
+	}();
+	return id;
+}
+
 std::string status_json()
 {
 	std::string blocked = blocked_reason(), u_blocked = blocked_reason(true);
@@ -461,6 +475,7 @@ std::string status_json()
 	obs_data_set_string(d.get(), "updated_from", updated_from.c_str());
 	obs_data_set_string(d.get(), "failed_to", failed_to.c_str());
 	obs_data_set_bool(d.get(), "ready", ready.load());
+	obs_data_set_string(d.get(), "boot", boot_id().c_str());
 	return obs_data_get_json(d.get());
 }
 

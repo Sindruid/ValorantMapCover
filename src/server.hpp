@@ -35,7 +35,12 @@ HttpResp settings_api(const HttpReq &r);
 
 namespace server {
 bool start(); // once; later calls return whether it runs
+void start_if_used(); // module load: start() if the settings page was opened before (or is being developed)
 void stop();
+// Where OBS is: the settings API answers 503 {"error": "starting"|"switching"|"closing"} unless Up
+// (the Update card's /settings/api/self-update always answers)
+enum class Phase { Starting, Up, Switching, Closing };
+void set_phase(Phase p);
 bool is_stopping();
 int port();
 const std::string &key();
